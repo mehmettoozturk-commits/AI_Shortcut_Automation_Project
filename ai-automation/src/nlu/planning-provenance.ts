@@ -2,7 +2,7 @@ import type { PlanningOutcome } from "./types.js";
 
 export type PlanningRoute = "local_template" | "clarification_required" | "ai_required" | "provider_unavailable";
 export type ResolutionSource = "unknown" | "local_template" | "rule_based" | "provider" | "deterministic_fallback" | "clarification_answer";
-export type ProviderSDK = "anthropic" | "gemini" | "openai_compatible";
+export type ProviderSDK = "anthropic" | "gemini" | "openai_compatible" | "ollama_local";
 
 export interface ProviderInvocation {
   readonly sdk: ProviderSDK;
