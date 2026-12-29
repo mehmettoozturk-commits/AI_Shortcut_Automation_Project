@@ -7,6 +7,21 @@ final class BackendURLConfigurationTests: XCTestCase {
     func testReleaseAcceptsProductionHTTPS() {
         XCTAssertEqual(BackendURLConfiguration.resolve(buildValue: productionURL, debugOverride: nil, isDebug: false)?.absoluteString, productionURL)
     }
+    // Reuse this class's existing approved productionURL fixture rather
+    // than adding another production endpoint literal. Pure URL validation
+    // only; no request is sent.
+    func testReleaseAuthUsesExistingPlanOriginAndIgnoresDebugOverride() throws {
+        let plan = try XCTUnwrap(BackendURLConfiguration.resolve(
+            buildValue: productionURL, debugOverride: nil, isDebug: false))
+        let origin = plan.deletingLastPathComponent().absoluteString
+        let foreign = "https://release.example.invalid"
+        XCTAssertEqual(BackendURLConfiguration.resolveAuth(buildValue: origin,
+            debugOverride: foreign, isDebug: false, planURL: plan)?.host, plan.host)
+        XCTAssertNil(BackendURLConfiguration.resolveAuth(buildValue: foreign,
+            debugOverride: origin, isDebug: false, planURL: plan))
+        XCTAssertNil(BackendURLConfiguration.resolveAuth(buildValue: nil,
+            debugOverride: origin, isDebug: false, planURL: plan))
+    }
     func testReleaseRejectsLocalhost() {
         XCTAssertNil(BackendURLConfiguration.resolve(buildValue: "http://localhost:3000/plan", debugOverride: nil, isDebug: false))
     }

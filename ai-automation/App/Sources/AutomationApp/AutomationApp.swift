@@ -50,9 +50,10 @@ struct AutomationApp: App {
         }
         let registry = try! CapabilityRegistry.loadFromBundle()
         let sessions = KeychainSessionStore(service: "com.aishortcut.AutomationApp.session")
-        let authURLString = ProcessInfo.processInfo.environment["AUTH_BACKEND_URL"]
-            ?? Bundle.main.object(forInfoDictionaryKey: "AuthBackendURL") as? String
-        let authOrigin = authURLString.flatMap(URL.init(string:))
+        let authBuildURL = Bundle.main.object(forInfoDictionaryKey: "AuthBackendURL") as? String
+        let authDebugOverride = ProcessInfo.processInfo.environment["AUTH_BACKEND_URL"]
+        let authOrigin = BackendURLConfiguration.resolveAuth(buildValue: authBuildURL,
+            debugOverride: authDebugOverride, isDebug: isDebug, planURL: backendURL)
         #if DEBUG
         let anonymousIdentityEnabled = ProcessInfo.processInfo.environment["ENABLE_ANONYMOUS_PLAN_IDENTITY"] == "1"
         #else

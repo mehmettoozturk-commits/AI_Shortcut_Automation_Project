@@ -79,6 +79,7 @@ public enum PlanHTTPStatusMessage {
     public static func localized(_ status: Int) -> String {
         switch status {
         case 401: return "Kimlik doğrulanamadı; işlem başlatılamadı."
+        case 404: return "Planlama uç noktası bulunamadı. Servis adresi veya dağıtımı kontrol edilmeli."
         case 409: return "Bu işlem daha önce gönderilmiş veya mevcut işlemle çakışıyor. Otomatik tekrar gönderilmedi."
         case 429: return "Günlük AI kullanım hakkın veya istek sınırı doldu. Yeni bir işlem göndermeden önce bekle."
         case 503: return "AI hizmeti veya güvenli yetkilendirme şu anda kullanılamıyor."

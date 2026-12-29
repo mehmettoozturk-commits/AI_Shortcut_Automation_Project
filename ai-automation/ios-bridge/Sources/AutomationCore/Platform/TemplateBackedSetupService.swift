@@ -41,7 +41,7 @@ public struct TemplateBackedSetupService: SetupService {
             return .noTemplateAvailable(reason: "Bu eylem registry'de bulunamadı.")
         }
 
-        guard let template = cap.template, let url = URL(string: template.iCloudURL) else {
+        guard let template = cap.template, let url = ShortcutTemplateURL.validated(template.iCloudURL) else {
             return .noTemplateAvailable(
                 reason: "\"\(cap.description)\" için henüz hazırlanmış bir şablon yok."
             )

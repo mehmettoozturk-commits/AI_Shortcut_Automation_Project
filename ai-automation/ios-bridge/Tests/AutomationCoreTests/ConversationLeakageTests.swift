@@ -55,7 +55,7 @@ final class ConversationLeakageTests: XCTestCase {
           "status": "plan",
           "plan": {
             "name": "Kullanıcıya bir bildirim gösterir",
-            "trigger": { "type": "ios.battery.falls_below", "device": null, "params": {} },
+            "trigger": { "type": "ios.battery.falls_below", "device": null, "params": { "level": 20, "condition": "below" } },
             "steps": [ { "type": "ios.notification.show" } ],
             "missing": [],
             "answers": {}
@@ -107,7 +107,12 @@ final class ConversationLeakageTests: XCTestCase {
         // --- Akış devam ediyor mu, yoksa bir yerde durup uyarıyor mu? ---
         guard case .understanding = machine.step else { return XCTFail("understanding bekleniyordu") }
         await machine.confirmUnderstanding()
-        guard case .previewConfirm = machine.step else { return XCTFail("previewConfirm bekleniyordu") }
+        guard case .previewConfirm(let draft, _, _) = machine.step else { return XCTFail("previewConfirm bekleniyordu") }
+        // Positive isolation fixture must be a complete typed battery plan.
+        XCTAssertTrue(draft.trigger.params?["level"]?.value is Double && draft.trigger.params?["level"]?.value as? Double == 20)
+        XCTAssertEqual(draft.trigger.params?["condition"]?.value as? String, "below")
+        let previewRecords = await repository.list()
+        XCTAssertTrue(previewRecords.isEmpty, "preview is not installation")
         await machine.create()
         guard case .setup = machine.step else { return XCTFail("setup bekleniyordu") }
         await machine.prepareHandoff()

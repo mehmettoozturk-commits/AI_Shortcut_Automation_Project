@@ -6,7 +6,9 @@ import SwiftUI
 struct AutomationDetailView: View {
     @ObservedObject var viewModel: BuilderViewModel
     let automation: Automation
+    var onRevisionOpened: () -> Void = {}
     @State private var confirmLocalDelete = false
+    @Environment(\.automationTransitionInProgress) private var sharedBusy
 
     private var draft: DraftAutomationPlan {
         DraftAutomationPlan(name: automation.name, trigger: automation.trigger, steps: automation.workflow)
@@ -14,114 +16,105 @@ struct AutomationDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Button("Geri") { viewModel.dismissAutomation() }
-                    .accessibilityIdentifier("detailBackButton")
+            VStack(alignment: .leading, spacing: 24) {
+                Button { viewModel.dismissAutomation() } label: {
+                    Label("Otomasyonlar", systemImage: "chevron.left").frame(minHeight: 44)
+                }.buttonStyle(.plain).foregroundStyle(AutomationTheme.accent).accessibilityIdentifier("detailBackButton")
 
-                Text(automation.name)
-                    .font(.title2.bold())
-                Text(statusText)
-                    .font(.headline)
-                    .accessibilityIdentifier("detailStatus")
-                Text(localStatusText)
-                    .accessibilityIdentifier("detailLocalLifecycle")
-
-                Text("Tetik: \(viewModel.triggerSummary(for: draft))")
-                ForEach(viewModel.actionSummaries(for: draft), id: \.self) { action in
-                    Text("Eylem: \(action)")
-                }
-
-                Text("Bu kayıt uygulamada saklanır. Kestirmeler'deki otomasyonun gerçekten çalıştığını buradan doğrulayamıyoruz.")
-                    .foregroundStyle(.secondary)
+                Text(automation.name).font(.largeTitle.weight(.bold)).accessibilityAddTraits(.isHeader)
+                AutomationBadge(text: statusText, warning: automation.installStatus != .installed).accessibilityIdentifier("detailStatus")
+                Text(localStatusText).font(.caption).foregroundStyle(AutomationTheme.secondary).accessibilityIdentifier("detailLocalLifecycle")
+                AutomationPlanCards(trigger: viewModel.triggerSummary(for: draft), actions: viewModel.actionSummaries(for: draft))
+                AutomationNotice(title: "Çalışması henüz doğrulanmadı.", message: "Bu kayıt uygulamada saklanır. Kestirmeler'deki otomasyonun gerçekten çalıştığını buradan doğrulayamıyoruz.", warning: true)
                 if automation.sourceAutomationId != nil {
-                    Text("Bu, önceki kayıttan ayrı bir kurulum denemesidir. Önceki Kestirmeler otomasyonu otomatik değiştirilmedi.")
-                        .foregroundStyle(.secondary)
+                    AutomationNotice(title: "Ayrı bir kurulum denemesi", message: "Bu, önceki kayıttan ayrı bir kurulum denemesidir. Önceki Kestirmeler otomasyonu otomatik değiştirilmedi.")
                 }
-
                 if automation.installStatus == .pendingUser && automation.status == .active {
-                    Button("Kuruluma devam et") {
-                        Task { await viewModel.resumeSelectedAutomation() }
-                    }
-                    .accessibilityIdentifier("resumeSetupButton")
+                    AutomationAsyncButton(title: "Kuruluma devam et", enabled: !viewModel.isSubmitting) {
+                        await viewModel.resumeSelectedAutomation()
+                    }.buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("resumeSetupButton")
                 }
-
                 if automation.installStatus == .installed {
-                    Button("Yeni kurulum olarak düzenle") {
-                        Task { await viewModel.editSelectedAsNewSetup() }
-                    }
-                    .accessibilityIdentifier("editAsNewSetupButton")
-                    Text("Bu işlem eski otomasyonu Kestirmeler'de değiştirmez. Değişiklikleri onaylarsan ayrı bir kurulum kaydı oluşturulur.")
-                        .foregroundStyle(.secondary)
-                }
-
-                if automation.status == .active || automation.status == .paused {
-                    Button(automation.status == .paused ? "Uygulamada yeniden etkinleştir" : "Uygulamada duraklat") {
-                        Task { await viewModel.toggleLocalPause() }
-                    }
-                    .accessibilityIdentifier("toggleLocalPauseButton")
-                }
-
-                Text("Bu düğme yalnız uygulamadaki kaydı değiştirir. Kestirmeler'de kurulu otomasyon varsa, onu kapatmak veya silmek için Kestirmeler > Otomasyon bölümünde ayrıca işlem yapmalısın.")
-                    .foregroundStyle(.secondary)
-
-                if automation.installStatus == .installed {
-                    Button("Test sonucunu bildir") {
-                        Task { await viewModel.beginUserTest() }
-                    }
-                    .accessibilityIdentifier("beginUserTestButton")
+                    AutomationAsyncButton(title: "Test sonucunu bildir", enabled: !viewModel.isSubmitting && !viewModel.testInProgress) {
+                        await viewModel.beginUserTest()
+                    }.buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("beginUserTestButton")
                     Text("Kestirmeler'deki otomasyonun çalışmasını uygulama doğrudan doğrulayamıyor. Test sonucunu sen bildirebilirsin.")
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(AutomationTheme.secondary)
                 }
-
                 if viewModel.testInProgress {
-                    Text("Sonucu sen mi gözledin?").font(.headline)
-                    Button("Çalıştı") {
-                        Task { await viewModel.reportUserTest(worked: true) }
+                    AutomationCard {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("Sonucu sen mi gözledin?").font(.headline)
+                            AutomationAsyncButton(title: "Çalıştı") { await viewModel.reportUserTest(worked: true) }
+                                .buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("reportTestWorkedButton")
+                            AutomationAsyncButton(title: "Çalışmadı") { await viewModel.reportUserTest(worked: false) }
+                                .buttonStyle(AutomationSecondaryButtonStyle()).accessibilityIdentifier("reportTestFailedButton")
+                            Button("Sonuç bildirmeden çık") { viewModel.cancelUserTest() }
+                                .buttonStyle(AutomationSecondaryButtonStyle())
+                        }
                     }
-                    .accessibilityIdentifier("reportTestWorkedButton")
-                    Button("Çalışmadı") {
-                        Task { await viewModel.reportUserTest(worked: false) }
-                    }
-                    .accessibilityIdentifier("reportTestFailedButton")
-                    Button("Sonuç bildirmeden çık") { viewModel.cancelUserTest() }
                 }
                 if let message = viewModel.activityMessage {
-                    Text(message).foregroundStyle(.secondary)
+                    Text(message).font(.subheadline).foregroundStyle(AutomationTheme.secondary)
                 }
-
-                Text("Etkinlik geçmişi").font(.headline)
+                Text("Etkinlik geçmişi").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 if viewModel.activities.isEmpty {
-                    Text("Bu kayıt için henüz etkinlik yok.").foregroundStyle(.secondary)
+                    Text("Bu kayıt için henüz etkinlik yok.").foregroundStyle(AutomationTheme.secondary)
                 } else {
                     ForEach(viewModel.activities) { event in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(activityTitle(event))
-                            Text(event.source == .userReported ? "Kaynak: kullanıcı bildirimi" : "Kaynak: uygulama işlemi")
-                                .foregroundStyle(.secondary)
-                            Text(event.timestamp.formatted(date: .abbreviated, time: .shortened))
-                                .foregroundStyle(.secondary)
-                        }
-                        .accessibilityElement(children: .combine)
+                        AutomationCard {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(activityTitle(event), systemImage: "clock").font(.subheadline.weight(.semibold))
+                                Text(event.source == .userReported ? "Kaynak: kullanıcı bildirimi" : "Kaynak: uygulama işlemi")
+                                    .font(.caption).foregroundStyle(AutomationTheme.secondary)
+                                Text(event.timestamp.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption).foregroundStyle(AutomationTheme.secondary)
+                            }
+                        }.accessibilityElement(children: .combine)
                     }
                 }
 
-                Button("Bu kaydı uygulamadan sil", role: .destructive) {
-                    confirmLocalDelete = true
+                Text("Diğer işlemler").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                if automation.installStatus == .installed {
+                    AutomationAsyncButton(title: "Yeni kurulum olarak düzenle", enabled: !viewModel.isSubmitting) {
+                        await viewModel.editSelectedAsNewSetup()
+                        if viewModel.selectedAutomation == nil,
+                           case .capturing(let text, let openedDraft, _) = viewModel.step,
+                           text.isEmpty, openedDraft == draft {
+                            onRevisionOpened()
+                        }
+                    }.buttonStyle(AutomationSecondaryButtonStyle()).accessibilityIdentifier("editAsNewSetupButton")
+                    Text("Bu işlem eski otomasyonu Kestirmeler'de değiştirmez. Değişiklikleri onaylarsan ayrı bir kurulum kaydı oluşturulur.")
+                        .font(.subheadline).foregroundStyle(AutomationTheme.secondary)
                 }
-                .accessibilityIdentifier("deleteLocalRecordButton")
-
+                if automation.status == .active || automation.status == .paused {
+                    AutomationAsyncButton(title: automation.status == .paused ? "Uygulamada yeniden etkinleştir" : "Uygulamada duraklat", enabled: !viewModel.isSubmitting) {
+                        await viewModel.toggleLocalPause()
+                    }.buttonStyle(AutomationSecondaryButtonStyle()).accessibilityIdentifier("toggleLocalPauseButton")
+                }
+                AutomationNotice(title: "Yalnızca uygulama kaydı değişir", message: "Bu düğme yalnız uygulamadaki kaydı değiştirir. Kestirmeler'de kurulu otomasyon varsa, onu kapatmak veya silmek için Kestirmeler > Otomasyon bölümünde ayrıca işlem yapmalısın.")
+                Button("Bu kaydı uygulamadan sil", role: .destructive) { confirmLocalDelete = true }
+                    .frame(maxWidth: .infinity, minHeight: 44).padding(.vertical, 8)
+                    .disabled(viewModel.isSubmitting).accessibilityIdentifier("deleteLocalRecordButton")
                 if let message = viewModel.lifecycleMessage {
-                    Text(message).foregroundStyle(.red)
+                    Text(message).foregroundStyle(AutomationTheme.warning)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding()
+            .frame(maxWidth: 620, alignment: .leading)
+            .padding(.horizontal, 24).padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
+        .background(AutomationTheme.background)
         .accessibilityIdentifier("automationDetail")
         .alert("Yalnız uygulama kaydı silinsin mi?", isPresented: $confirmLocalDelete) {
             Button("Vazgeç", role: .cancel) {}
             Button("Kaydı sil", role: .destructive) {
-                Task { await viewModel.deleteSelectedLocalRecord() }
+                guard !sharedBusy.wrappedValue else { return }
+                sharedBusy.wrappedValue = true
+                Task {
+                    defer { sharedBusy.wrappedValue = false }
+                    await viewModel.deleteSelectedLocalRecord()
+                }
             }
         } message: {
             Text("Kestirmeler'deki otomasyon veya kestirme silinmez. Varsa, onu Kestirmeler uygulamasından ayrıca silmelisin. Bekleyen kurulumun devam kaydı kaldırılır; işlem kimliği etkinlik geçmişinde kalabilir.")

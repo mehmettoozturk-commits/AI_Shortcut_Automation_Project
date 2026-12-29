@@ -1,46 +1,28 @@
-// Phase 5A İş 0 — `.installed` ve `.success`. İkisi ayrı ekran: birinden
-// diğerine geçiş BuilderMachine'de otomatik değil (showSuccess() ayrı,
-// açık bir çağrı) — akışın hiçbir adımı kendiliğinden ilerlemiyor
-// prensibiyle tutarlı.
-
 import AutomationCore
 import SwiftUI
 
 struct InstalledView: View {
     @ObservedObject var viewModel: BuilderViewModel
     let automation: Automation
-
     var body: some View {
-        VStack(spacing: 16) {
-            Text("Kurulumu tamamladığını bildirdin.")
-                .font(.headline)
-            Text("Kestirmeler'in gerçekten çalıştığını bu uygulama henüz doğrulayamaz. Tetikleyiciyi güvenli bir şekilde test etmeni öneririz.")
-            Text(automation.name)
-                .accessibilityIdentifier("installedAutomationName")
-
-            Button("Tamam") {
-                viewModel.showSuccess()
-            }
-            .accessibilityIdentifier("installedDoneButton")
+        AutomationFlowScreen(title: "Kurulum bildirimin kaydedildi.", stage: 2) {
+            AutomationBadge(text: "Kurulum bildirildi")
+            AutomationCard { Text(automation.name).font(.headline).accessibilityIdentifier("installedAutomationName") }
+            AutomationNotice(title: "Çalışması henüz doğrulanmadı.", message: "Kestirmeler'in gerçekten çalıştığını bu uygulama henüz doğrulayamaz. Çalışma koşulunu güvenli bir şekilde test etmeni öneririz.", warning: true)
+            Button("Tamam") { viewModel.showSuccess() }.buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("installedDoneButton")
         }
-        .padding()
     }
 }
 
 struct SuccessView: View {
     @ObservedObject var viewModel: BuilderViewModel
     let automation: Automation
-
     var body: some View {
-        VStack(spacing: 16) {
-            Text("\(automation.name) otomasyonlarında görünüyor; çalıştığı henüz doğrulanmadı.")
+        AutomationFlowScreen(title: "Otomasyonlarında kayıtlı.", stage: 2) {
+            AutomationNotice(title: automation.name, message: "Kurulumu tamamladığını bildirdin; çalıştığı henüz doğrulanmadı.")
                 .accessibilityIdentifier("successMessage")
-
-            Button("Bitir") {
-                Task { await viewModel.close() }
-            }
-            .accessibilityIdentifier("successCloseButton")
+            AutomationAsyncButton(title: "Ana ekrana dön") { await viewModel.close() }
+                .buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("successCloseButton")
         }
-        .padding()
     }
 }

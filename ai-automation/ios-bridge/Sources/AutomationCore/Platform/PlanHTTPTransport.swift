@@ -30,12 +30,30 @@ public protocol PlanCredentialSource: Sendable {
     func planSession() async throws -> SecureAccountSession?
 }
 
-/// No authenticated redirect is followed, even to the same host. Reconfiguration must be explicit.
+/// No backend redirect is followed, even for guests or to the same host.
 final class PlanCredentialRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+/// One shared, redirect-blocked session factory for both plan and auth.
+/// URLProtocol classes in an injected configuration remain available for
+/// synthetic tests; no custom trust or certificate handling is introduced.
+enum BackendSessionFence {
+    static func bind(_ session: URLSession) -> URLSession {
+        let configuration = session.configuration
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpAdditionalHeaders = configuration.httpAdditionalHeaders?.filter {
+            !["authorization", "cookie", "proxy-authorization", "x-automation-guest-token", "x-automation-operation-id"]
+                .contains(String(describing: $0.key).lowercased())
+        }
+        return URLSession(configuration: configuration, delegate: PlanCredentialRedirectBlocker(), delegateQueue: nil)
     }
 }
 
@@ -69,13 +87,9 @@ public struct URLSessionPlanTransport: OperationBoundPlanHTTPTransport {
 
     private func trustedCredentialTarget() -> Bool {
         guard let origin = credentialOrigin,
-              url.scheme?.lowercased() == "https", origin.scheme?.lowercased() == "https",
-              let host = url.host, let expectedHost = origin.host,
-              !host.isEmpty, host.lowercased() == expectedHost.lowercased(),
-              (url.port ?? 443) == (origin.port ?? 443),
-              url.user == nil, url.password == nil, origin.user == nil, origin.password == nil
-        else { return false }
-        return true
+              BackendURLConfiguration.isAuthOrigin(origin),
+              BackendURLConfiguration.isPlanURL(url) else { return false }
+        return BackendURLConfiguration.sameOrigin(url, origin)
     }
 
     public func send(requestBody: Data) async throws -> PlanHTTPResult {
@@ -84,6 +98,9 @@ public struct URLSessionPlanTransport: OperationBoundPlanHTTPTransport {
 
     public func send(requestBody: Data, operationID: UUID) async throws -> PlanHTTPResult {
         try Task.checkCancellation()
+        guard BackendURLConfiguration.isPlanURL(url) else {
+            throw PlannerError.plannerUnreachable(message: "Plan sunucusu adresi geçersiz.")
+        }
         let account: SecureAccountSession?
         do { account = try await credentials?.planSession() }
         catch { throw PlannerError.plannerUnreachable(message: "Hesap oturumu güvenli biçimde okunamadı.") }
@@ -161,16 +178,7 @@ public struct URLSessionPlanTransport: OperationBoundPlanHTTPTransport {
         else if let anonymous { request.setValue(anonymous, forHTTPHeaderField: "X-Automation-Guest-Token") }
         if let operation { request.setValue(operation, forHTTPHeaderField: "X-Automation-Operation-ID") }
         request.httpBody = body
-        let configuration = session.configuration
-        configuration.urlCache = nil
-        configuration.urlCredentialStorage = nil
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.httpAdditionalHeaders = configuration.httpAdditionalHeaders?.filter {
-            !["authorization", "x-automation-guest-token", "x-automation-operation-id"].contains(String(describing: $0.key).lowercased())
-        }
-        let boundSession = URLSession(configuration: configuration,
-                                      delegate: account == nil && !anonymousIdentityEnabled ? nil : PlanCredentialRedirectBlocker(), delegateQueue: nil)
+        let boundSession = BackendSessionFence.bind(session)
         defer { boundSession.finishTasksAndInvalidate() }
         let data: Data
         let response: URLResponse
@@ -185,10 +193,9 @@ public struct URLSessionPlanTransport: OperationBoundPlanHTTPTransport {
         guard let http = response as? HTTPURLResponse else {
             throw PlannerError.plannerUnreachable(message: "Geçersiz HTTP yanıtı (HTTPURLResponse değil).")
         }
-        if anonymousIdentityEnabled {
-            guard let responseURL = http.url, SecureAnonymousCredential.canonicalOrigin(responseURL) == SecureAnonymousCredential.canonicalOrigin(url) else {
-                throw PlannerError.plannerUnreachable(message: "Beklenmeyen kimlik sunucusu yanıtı.")
-            }
+        guard !(300...399).contains(http.statusCode), let responseURL = http.url,
+              BackendURLConfiguration.sameEndpoint(responseURL, target) else {
+            throw PlannerError.plannerUnreachable(message: "Beklenmeyen plan sunucusu yanıtı.")
         }
         return PlanHTTPResult(statusCode: http.statusCode, body: data)
     }

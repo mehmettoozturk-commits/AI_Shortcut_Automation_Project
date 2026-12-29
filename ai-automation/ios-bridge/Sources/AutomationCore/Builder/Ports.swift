@@ -70,10 +70,26 @@ public enum AutomationStorageState: Sendable, Equatable {
     case ready, readError, corrupt
 }
 
+/// Token belongs to one repository instance and changes on every successful
+/// row mutation, including pause/resume ABA. It is not the saved plan version.
+public struct AutomationRecordSnapshot: Sendable {
+    public let record: Automation
+    public let mutationToken: UUID
+
+    public init(record: Automation, mutationToken: UUID) {
+        self.record = record
+        self.mutationToken = mutationToken
+    }
+}
+
 public protocol AutomationRepository: Sendable {
     func list() async -> [Automation]
     func storageState() async -> AutomationStorageState
     @discardableResult func save(_ automation: Automation) async -> Bool
+    func snapshot(_ id: String) async -> AutomationRecordSnapshot?
+    /// Atomic compare+persist on the repository actor. nil means insert only;
+    /// a token means replace that exact unchanged row only. No fallback upsert.
+    func compareAndSave(_ automation: Automation, expected: UUID?) async -> UUID?
     func setActive(_ id: String, active: Bool) async -> Bool
     /// Deletes only the app's local record; never a Shortcuts artifact.
     func deleteLocalRecord(_ id: String) async -> Bool

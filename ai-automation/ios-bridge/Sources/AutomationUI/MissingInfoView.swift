@@ -1,5 +1,3 @@
-// Phase 4D-1 — eksik bilgi sorusu (docs/ux.md §7.4: her seferinde TEK soru).
-
 import AutomationCore
 import SwiftUI
 
@@ -7,37 +5,36 @@ struct MissingInfoView: View {
     @ObservedObject var viewModel: BuilderViewModel
     let draft: DraftAutomationPlan
     let question: MissingInfoField
-    @State private var freeText: String = ""
-
+    @State private var freeText = ""
     var body: some View {
-        VStack(spacing: 16) {
-            Text(question.question)
-                .font(.headline)
-                .accessibilityIdentifier("missingInfoQuestion")
-
+        AutomationFlowScreen(title: "Bir ayrıntıyı tamamlayalım.") {
+            Text(question.question).font(.title2.weight(.semibold)).accessibilityIdentifier("missingInfoQuestion")
             if question.options.isEmpty {
-                TextField("Cevabın", text: $freeText)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("missingInfoFreeText")
-                Button("Gönder") {
-                    Task { await viewModel.answerMissingInfo(freeText) }
+                AutomationCard {
+                    TextField("Cevabın", text: $freeText).textFieldStyle(.plain).accessibilityIdentifier("missingInfoFreeText")
+                        .onChange(of: freeText) { _ in
+                            if question.id == "battery_level" { viewModel.clearBatteryAnswerValidation() }
+                        }
                 }
-                .accessibilityIdentifier("missingInfoFreeTextSubmit")
+                AutomationAsyncButton(title: "Devam et", enabled: !freeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                    await viewModel.answerMissingInfo(freeText)
+                }.buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("missingInfoFreeTextSubmit")
             } else {
                 ForEach(question.options, id: \.self) { option in
-                    Button(option) {
-                        Task { await viewModel.answerMissingInfo(option) }
-                    }
+                    AutomationAsyncButton(title: option) { await viewModel.answerMissingInfo(option) }
+                        .buttonStyle(AutomationSecondaryButtonStyle())
                 }
             }
-
+            if question.id == "battery_level", let message = viewModel.batteryAnswerValidationMessage {
+                Text(message)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AutomationTheme.warning)
+                    .accessibilityIdentifier("batteryAnswerValidationMessage")
+            }
             if question.optional {
-                Button("Şimdilik geç") {
-                    Task { await viewModel.skipMissingInfo() }
-                }
-                .accessibilityIdentifier("missingInfoSkip")
+                AutomationAsyncButton(title: "Şimdilik geç") { await viewModel.skipMissingInfo() }
+                    .buttonStyle(AutomationSecondaryButtonStyle()).accessibilityIdentifier("missingInfoSkip")
             }
         }
-        .padding()
     }
 }

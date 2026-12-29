@@ -22,17 +22,23 @@ final class VoiceInputController: ObservableObject {
     private var startAttempt: UUID?
     private let resources = VoiceResourceOwner()
 
-    func start() async {
-        guard !isRecording, !gate.isStarting else { return }
+    func start(intentIsCurrent: @MainActor () -> Bool, captureIsAllowed: @MainActor () -> Bool) async {
+        guard intentIsCurrent(), captureIsAllowed(), !isRecording, !gate.isStarting else { return }
         let attempt = UUID()
         startAttempt = attempt
         message = nil
         let authorized = await gate.authorize(permission: { [weak self] in
-            guard let self else { return false }
-            guard await self.speechPermission(), self.startAttempt == attempt else { return false }
-            return await self.microphonePermission()
+            guard let self, intentIsCurrent() else { return false }
+            guard await self.speechPermission(), self.startAttempt == attempt,
+                  intentIsCurrent() else { return false }
+            let granted = await self.microphonePermission()
+            return granted && self.startAttempt == attempt && intentIsCurrent()
         })
         guard startAttempt == attempt else { return }
+        // Permission prompts can transiently make the scene inactive. A valid
+        // permission result is not permission to activate audio while inactive;
+        // retire this attempt, never queue a capture for foreground return.
+        guard intentIsCurrent(), captureIsAllowed() else { stop(); return }
         guard let session = authorized else {
             // A stop during the permission dialog is cancellation, not denial.
             // No audio resources have been installed at this point.
