@@ -32,6 +32,9 @@ struct AccountReleasePresentation {
 
     // Verified local release records; no online lookup or inferred installation.
     static let history = [
+        ReleaseNote(identifier: "1.0.8 (13)",
+                    detail: "Evden ayrılırken Wi-Fi kapatma ve hücresel veri açma isteğinin doğal Türkçe yazım çeşitleri için elle kurulum rehberi; başarısız Kestirmeler açılışı ve kayıt hatasında güvenli yeniden deneme. Otomatik ayar değiştirme yok.",
+                    evidence: "Yerel kaynak ve sentetik testler; yeni sürümde fiziksel kabul doğrulanmadı."),
         ReleaseNote(identifier: "1.0.7 (12)",
                     detail: "Evden ayrılırken Wi-Fi ve hücresel veri için koşullu elle kurulum rehberi; cihaz desteği doğrulanmadı, hiçbir ayar değiştirilmedi. Eksik planlama uç noktası için açık uyarı.",
                     evidence: "Yerel kaynak testleri; fiziksel kabul doğrulanmadı."),
