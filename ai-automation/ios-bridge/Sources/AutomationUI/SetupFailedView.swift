@@ -1,9 +1,3 @@
-// Phase 5A İş 0 — `.setupFailed`: GERÇEKTEN bilinen bir başarısızlık
-// (örn. registry'de şablon yok, Shortcuts açılamadı, kullanıcı
-// kuramadığını/bağlayamadığını bildirdi) — "Apple'dan cevap gelmedi"
-// gibi belirsiz bir durumla KARIŞTIRILMAZ (bkz. Ports.swift PrepareResult
-// yorumu).
-
 import AutomationCore
 import SwiftUI
 
@@ -12,24 +6,13 @@ struct SetupFailedView: View {
     let draft: DraftAutomationPlan
     let setup: SetupKind
     let reason: String
-
     var body: some View {
-        VStack(spacing: 16) {
-            Text("Kurulum tamamlanamadı")
-                .font(.headline)
-            Text(reason)
-                .accessibilityIdentifier("setupFailedReason")
-
-            Button("Tekrar Dene") {
-                Task { await viewModel.retrySetup() }
-            }
-            .accessibilityIdentifier("retrySetupButton")
-
-            Button("Baştan Başla") {
-                Task { await viewModel.close() }
-            }
-            .accessibilityIdentifier("setupFailedCloseButton")
+        AutomationFlowScreen(title: "Kurulum tamamlanamadı.", stage: 2) {
+            AutomationNotice(title: "Bir adım eksik kaldı", message: reason, warning: true).accessibilityIdentifier("setupFailedReason")
+            AutomationAsyncButton(title: "Tekrar dene", enabled: !viewModel.isSubmitting) { await viewModel.retrySetup() }
+                .buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("retrySetupButton")
+            AutomationAsyncButton(title: "Ana ekrana dön") { await viewModel.close() }
+                .buttonStyle(AutomationSecondaryButtonStyle()).accessibilityIdentifier("setupFailedCloseButton")
         }
-        .padding()
     }
 }

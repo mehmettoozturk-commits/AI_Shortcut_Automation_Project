@@ -18,7 +18,9 @@ public struct URLSessionAccountAuthBackend: AccountAuthBackend {
     private let session: URLSession
 
     public init(baseURL: URL, session: URLSession = .shared) throws {
-        guard baseURL.scheme?.lowercased() == "https", baseURL.host != nil else {
+        // App composition supplies the approved origin; reject non-origin
+        // URL shapes here too, including for injected development fixtures.
+        guard BackendURLConfiguration.isAuthOrigin(baseURL) else {
             throw AccountBackendError.insecureURL
         }
         self.baseURL = baseURL
@@ -79,8 +81,8 @@ public struct URLSessionAccountAuthBackend: AccountAuthBackend {
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (_, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw AccountBackendError.invalidResponse }
+        request.timeoutInterval = 30
+        let (_, http) = try await sendBound(request)
         if http.statusCode == 401 { return invalidMeansDone }
         guard http.statusCode == 200 else { throw AccountBackendError.rejected }
         return true
@@ -94,8 +96,7 @@ public struct URLSessionAccountAuthBackend: AccountAuthBackend {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpBody = try body.map { try JSONEncoder().encode($0) }
         request.timeoutInterval = 30
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw AccountBackendError.invalidResponse }
+        let (data, http) = try await sendBound(request)
         if path == "auth/account", http.statusCode == 500 { throw AccountBackendError.deletionOutcomeUnknown }
         if http.statusCode == 410 { throw AccountBackendError.creationExpired }
         if http.statusCode == 409 { throw AccountBackendError.accountExists }
@@ -105,6 +106,22 @@ public struct URLSessionAccountAuthBackend: AccountAuthBackend {
             throw AccountBackendError.invalidResponse
         }
         return parsed
+    }
+
+    private func sendBound(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let target = request.url, BackendURLConfiguration.sameOrigin(target, baseURL) else {
+            throw AccountBackendError.insecureURL
+        }
+        let bound = BackendSessionFence.bind(session)
+        defer { bound.finishTasksAndInvalidate() }
+        let (data, response) = try await bound.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              !(300...399).contains(http.statusCode), let actual = http.url,
+              BackendURLConfiguration.sameEndpoint(actual, target) else {
+            // An unexpected response cannot establish auth or a deletion receipt.
+            throw AccountBackendError.invalidResponse
+        }
+        return (data, http)
     }
 
     private struct ChallengeResponse: Decodable { let challengeId: String; let nonce: String }

@@ -14,6 +14,7 @@ import Foundation
 public final class BuilderViewModel: ObservableObject {
     @Published public private(set) var step: BuilderStep
     @Published public private(set) var plannerFailure: PlannerError?
+    @Published public private(set) var batteryAnswerValidationMessage: String?
     @Published public private(set) var persistenceMessage: String?
     @Published public private(set) var storageMessage: String?
     @Published public private(set) var isSubmitting = false
@@ -43,9 +44,37 @@ public final class BuilderViewModel: ObservableObject {
     private let activityStore: AutomationActivityStore?
     private var currentTestRequestID: String?
     private var activityBusy = false
+    private var selectionGeneration = UUID()
+    private var detailOperation = UUID()
+    private var listGeneration = UUID()
+    private var activityGeneration = UUID()
+    private var testGeneration = UUID()
+
+    private func replaceSelection(_ automation: Automation?) {
+        selectionGeneration = UUID()
+        detailOperation = UUID()
+        activityGeneration = UUID()
+        testGeneration = UUID()
+        selectedAutomation = automation
+        lifecycleMessage = nil
+        activities = []
+        activityMessage = nil
+        testInProgress = false
+        currentTestRequestID = nil
+    }
+
+    private func beginDetailOperation() -> UUID {
+        detailOperation = UUID()
+        return detailOperation
+    }
+
+    private func ownsDetail(_ operation: UUID) -> Bool {
+        detailOperation == operation
+    }
     private var cancellable: AnyCancellable?
     private var plannerFailureCancellable: AnyCancellable?
     private var persistenceCancellable: AnyCancellable?
+    private var batteryAnswerValidationCancellable: AnyCancellable?
 
     public init(machine: BuilderMachine, registry: CapabilityRegistry, repository: AutomationRepository, accountService: AccountService? = nil, accountLinkAvailable: Bool = false, activityStore: AutomationActivityStore? = nil) {
         self.machine = machine
@@ -60,6 +89,9 @@ public final class BuilderViewModel: ObservableObject {
         }
         self.plannerFailureCancellable = machine.$plannerFailure.sink { [weak self] error in
             self?.plannerFailure = error
+        }
+        self.batteryAnswerValidationCancellable = machine.$batteryAnswerValidationMessage.sink { [weak self] message in
+            self?.batteryAnswerValidationMessage = message
         }
         self.persistenceCancellable = machine.$persistenceMessage.sink { [weak self] message in
             self?.persistenceMessage = message
@@ -84,6 +116,7 @@ public final class BuilderViewModel: ObservableObject {
     /// (bkz. BuilderMachine.edit()).
     public func edit() { machine.edit() }
     public func answerMissingInfo(_ answer: String) async { await machine.answerMissingInfo(answer) }
+    public func clearBatteryAnswerValidation() { machine.clearBatteryAnswerValidation() }
     public func skipMissingInfo() async { await machine.skipMissingInfo() }
     public func chooseAlternative(_ capabilityId: String) { machine.chooseAlternative(capabilityId) }
 
@@ -104,78 +137,89 @@ public final class BuilderViewModel: ObservableObject {
     /// belleğinde tuttuğu ayrı bir liste DEĞİL (bkz. Test 3: uygulama
     /// kapat/aç sonrası bu çağrı, dosyadan YENİDEN okur).
     public func refreshAutomations() async {
-        automations = await repository.list()
-        storageMessage = await repository.storageState() == .ready ? nil
+        let generation = UUID()
+        listGeneration = generation
+        let records = await repository.list()
+        let state = await repository.storageState()
+        guard listGeneration == generation else { return }
+        automations = records
+        storageMessage = state == .ready ? nil
             : "Otomasyon kayıtları okunamıyor. Mevcut veri korunuyor; kurtarma gerekiyor."
     }
 
     public func showAutomation(_ automation: Automation) {
-        selectedAutomation = automation
-        lifecycleMessage = nil
-        activityMessage = nil
-        testInProgress = false
-        currentTestRequestID = nil
-        Task { await refreshActivities() }
+        if let previous = selectedAutomation {
+            machine.invalidateSetupForRecord(previous.id)
+        }
+        replaceSelection(automation)
+        let generation = selectionGeneration
+        Task { await refreshActivities(selection: generation) }
     }
 
     public func dismissAutomation() {
-        selectedAutomation = nil
-        lifecycleMessage = nil
-        activities = []
-        activityMessage = nil
-        testInProgress = false
-        currentTestRequestID = nil
+        if let selectedAutomation { machine.invalidateSetupForRecord(selectedAutomation.id) }
+        replaceSelection(nil)
     }
 
     public func resumeSelectedAutomation() async {
         guard let selectedAutomation, selectedAutomation.status == .active else { return }
-        let id = selectedAutomation.id
-        if await machine.resumePending(id) {
-            self.selectedAutomation = nil
+        let operation = beginDetailOperation()
+        if await machine.resumePending(selectedAutomation.id), ownsDetail(operation) {
+            replaceSelection(nil)
         }
     }
 
     public func toggleLocalPause() async {
         guard let selectedAutomation else { return }
+        let operation = beginDetailOperation()
         let shouldActivate = selectedAutomation.status == .paused
+        machine.invalidateSetupForRecord(selectedAutomation.id)
         guard await repository.setActive(selectedAutomation.id, active: shouldActivate) else {
-            lifecycleMessage = "Bu değişiklik kaydedilemedi. Tekrar dene."
+            if ownsDetail(operation) { lifecycleMessage = "Bu değişiklik kaydedilemedi. Tekrar dene." }
             return
         }
-        automations = await repository.list()
-        self.selectedAutomation = automations.first { $0.id == selectedAutomation.id }
+        // The write was accepted independently of the detail selection.
+        await refreshAutomations()
         await appendActivity(.lifecycleChanged, source: .appObserved, for: selectedAutomation)
-        lifecycleMessage = nil
+        guard ownsDetail(operation) else { return }
+        let current = await repository.snapshot(selectedAutomation.id)?.record
+        guard ownsDetail(operation) else { return }
+        if current == nil { replaceSelection(nil) }
+        else { self.selectedAutomation = current; lifecycleMessage = nil }
     }
 
     public func deleteSelectedLocalRecord() async {
         guard let selectedAutomation else { return }
+        let operation = beginDetailOperation()
+        machine.invalidateSetupForRecord(selectedAutomation.id)
         guard await repository.deleteLocalRecord(selectedAutomation.id) else {
-            lifecycleMessage = "Kayıt silinemedi. Tekrar dene."
+            if ownsDetail(operation) { lifecycleMessage = "Kayıt silinemedi. Tekrar dene." }
             return
         }
-        automations = await repository.list()
+        await refreshAutomations()
         await appendActivity(.lifecycleChanged, source: .appObserved, for: selectedAutomation)
-        self.selectedAutomation = nil
-        lifecycleMessage = nil
+        guard ownsDetail(operation) else { return }
+        replaceSelection(nil)
     }
 
     public func editSelectedAsNewSetup() async {
         guard let selectedAutomation else { return }
-        if await machine.openRevision(of: selectedAutomation.id) {
-            self.selectedAutomation = nil
-            lifecycleMessage = nil
-        } else {
-            lifecycleMessage = "Bu kayıt yeni kurulum taslağına açılamadı."
-        }
+        let operation = beginDetailOperation()
+        let opened = await machine.openRevision(of: selectedAutomation.id)
+        guard ownsDetail(operation) else { return }
+        if opened { replaceSelection(nil) }
+        else { lifecycleMessage = "Bu kayıt yeni kurulum taslağına açılamadı." }
     }
 
     public func beginUserTest() async {
         guard let selectedAutomation, !testInProgress, !activityBusy else { return }
         activityBusy = true
         defer { activityBusy = false }
+        let generation = testGeneration
         let requestID = UUID().uuidString
-        guard await appendActivity(.testRequested, source: .appObserved, for: selectedAutomation, eventId: requestID) else {
+        let saved = await appendActivity(.testRequested, source: .appObserved, for: selectedAutomation, eventId: requestID)
+        guard testGeneration == generation else { return }
+        guard saved else {
             activityMessage = "Test isteği kaydedilemedi. Tekrar dene."
             return
         }
@@ -185,6 +229,7 @@ public final class BuilderViewModel: ObservableObject {
     }
 
     public func cancelUserTest() {
+        testGeneration = UUID()
         testInProgress = false
         currentTestRequestID = nil
     }
@@ -195,7 +240,10 @@ public final class BuilderViewModel: ObservableObject {
         activityBusy = true
         defer { activityBusy = false }
         let type: ActivityEventType = worked ? .testUserPassed : .testUserFailed
-        guard await appendActivity(type, source: .userReported, for: selectedAutomation, eventId: "result-\(requestID)") else {
+        let generation = testGeneration
+        let saved = await appendActivity(type, source: .userReported, for: selectedAutomation, eventId: "result-\(requestID)")
+        guard testGeneration == generation else { return }
+        guard saved else {
             activityMessage = "Test bildirimi kaydedilemedi. Tekrar dene."
             return
         }
@@ -206,12 +254,17 @@ public final class BuilderViewModel: ObservableObject {
             : "Kullanıcı testin başarısız olduğunu bildirdi."
     }
 
-    private func refreshActivities() async {
+    private func refreshActivities(selection: UUID) async {
+        guard selectionGeneration == selection else { return }
+        let generation = UUID()
+        activityGeneration = generation
         guard let selectedAutomation, let activityStore else {
             activities = []
             return
         }
-        activities = await activityStore.list().filter { $0.revisionId == selectedAutomation.id }
+        let records = await activityStore.list().filter { $0.revisionId == selectedAutomation.id }
+        guard selectionGeneration == selection, activityGeneration == generation else { return }
+        activities = records
     }
 
     @discardableResult
@@ -229,7 +282,7 @@ public final class BuilderViewModel: ObservableObject {
             timestamp: Date()
         )
         let saved = await activityStore.append(event)
-        if saved { await refreshActivities() }
+        if saved { await refreshActivities(selection: selectionGeneration) }
         return saved
     }
 

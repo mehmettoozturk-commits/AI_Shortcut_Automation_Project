@@ -1,8 +1,3 @@
-// Phase 5A İş 0 — `.linkingTrigger`: kestirme eklendi ama tetikleyici
-// HENÜZ bağlanmadı — bu programatik değil, kullanıcı Kestirmeler'in
-// Otomasyon sekmesinde elle bağlamalı (Phase 3B Test 2, gerçek cihaz).
-// `steps` registry'den gelir, burada UYDURULMAZ.
-
 import AutomationCore
 import SwiftUI
 
@@ -11,29 +6,17 @@ struct LinkingTriggerView: View {
     let draft: DraftAutomationPlan
     let setup: SetupKind
     let steps: [String]
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Son bir adım kaldı: tetikleyiciyi bağla")
-                .font(.headline)
-
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(steps, id: \.self) { step in
-                    Text("• \(step)")
-                }
-            }
-            .accessibilityIdentifier("triggerLinkingSteps")
-
-            Button("Bağladım") {
-                Task { await viewModel.confirmTriggerLinked() }
-            }
-            .accessibilityIdentifier("confirmTriggerLinkedButton")
-
-            Button("Bağlayamadım") {
-                Task { await viewModel.reportInstallFailed(reason: "Tetikleyici bağlanamadı.") }
-            }
-            .accessibilityIdentifier("reportTriggerNotLinkedButton")
+        AutomationFlowScreen(title: "Ne zaman çalışacağını bağla.", stage: 2) {
+            AutomationBadge(text: "ADIM 2 / 2")
+            AutomationCard { AutomationInstructionList(steps: steps) }.accessibilityIdentifier("triggerLinkingSteps")
+            AutomationNotice(title: "Bu adım Kestirmeler’de tamamlanır", message: "Kestirmeyi eklemiş olman, çalışma koşulunu da bağladığın anlamına gelmez. Aşağıdaki onay yalnızca senin bildirimini kaydeder.")
+            AutomationAsyncButton(title: "Çalışma koşulunu bağladım", enabled: !viewModel.isSubmitting) {
+                await viewModel.confirmTriggerLinked()
+            }.buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("confirmTriggerLinkedButton")
+            AutomationAsyncButton(title: "Bağlayamadım") {
+                await viewModel.reportInstallFailed(reason: "Tetikleyici bağlanamadı.")
+            }.buttonStyle(AutomationSecondaryButtonStyle()).accessibilityIdentifier("reportTriggerNotLinkedButton")
         }
-        .padding()
     }
 }

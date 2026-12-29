@@ -1,7 +1,3 @@
-// Phase 4D-1 — `.previewConfirm`: son önizleme.
-// Phase 5A İş 0 — "Otomasyonu Oluştur" artık gerçekten `create()`'e
-// bağlı (kurulum akışının geri kalanı da bağlandı, bkz. AutomationRootView).
-
 import AutomationCore
 import SwiftUI
 
@@ -10,29 +6,24 @@ struct ReadyView: View {
     let draft: DraftAutomationPlan
     let missingPermissions: [String]
     let disclosures: [String]
-
+    var triggerPreview: String { viewModel.triggerSummary(for: draft) }
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Otomasyon hazır.")
-                .font(.headline)
-
+        AutomationFlowScreen(title: "Planını kontrol et.") {
+            AutomationPlanCards(trigger: triggerPreview, actions: viewModel.actionSummaries(for: draft), triggerIdentifier: "readyTriggerPreview")
             if !missingPermissions.isEmpty {
-                Text("Gereken izinler: \(missingPermissions.joined(separator: ", "))")
+                AutomationNotice(title: "Gereken izinler", message: missingPermissions.joined(separator: ", "), warning: true)
                     .accessibilityIdentifier("missingPermissionsNote")
             }
-
-            ForEach(disclosures, id: \.self) { disclosure in
-                Text("• \(disclosure)")
+            AutomationNotice(title: "Kurulumda birlikte ilerleyeceğiz.", message: "Gereken son adımları göstereceğiz. Planın hazır olması, otomasyonun kurulduğu veya çalıştığı anlamına gelmez.")
+            ForEach(Array(disclosures.enumerated()), id: \.offset) { _, disclosure in
+                Label(disclosure, systemImage: "info.circle").font(.subheadline).foregroundStyle(AutomationTheme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Button("Otomasyonu Oluştur") {
-                Task { await viewModel.createAutomation() }
-            }
-            .accessibilityIdentifier("createAutomationButton")
-
-            Button("✎ Değiştir") { viewModel.edit() }
-                .accessibilityIdentifier("reviseButton")
+            AutomationAsyncButton(title: "Kuruluma geç", enabled: !viewModel.isSubmitting) {
+                await viewModel.createAutomation()
+            }.buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("createAutomationButton")
+            Button("İsteği değiştir") { viewModel.edit() }
+                .buttonStyle(AutomationSecondaryButtonStyle()).accessibilityIdentifier("reviseButton")
         }
-        .padding()
     }
 }

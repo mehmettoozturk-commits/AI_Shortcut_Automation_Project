@@ -18,6 +18,9 @@ public actor FileBackedAutomationRepository: AutomationRepository {
     private let fileURL: URL
     private var cache: [Automation]?
     private var failure: AutomationStorageState?
+    // Instance-local mutation tokens need no on-disk schema migration. A
+    // different actor/process is not a supported concurrent writer.
+    private var mutationTokens: [String: UUID] = [:]
 
     public init(fileURL: URL) {
         self.fileURL = fileURL
@@ -39,13 +42,43 @@ public actor FileBackedAutomationRepository: AutomationRepository {
     }
 
     @discardableResult public func save(_ automation: Automation) async -> Bool {
-        guard var items = load() else { return false }
+        guard let items = load() else { return false }
+        return write(automation, in: items)
+    }
+
+    public func snapshot(_ id: String) async -> AutomationRecordSnapshot? {
+        guard let items = load() else { return nil }
+        let matches = items.filter { $0.id == id }
+        guard matches.count == 1, let record = matches.first else { return nil }
+        let token = mutationTokens[id] ?? UUID()
+        mutationTokens[id] = token
+        return AutomationRecordSnapshot(record: record, mutationToken: token)
+    }
+
+    public func compareAndSave(_ automation: Automation, expected: UUID?) async -> UUID? {
+        guard let items = load() else { return nil }
+        let matches = items.filter { $0.id == automation.id }
+        if let expected {
+            guard matches.count == 1, mutationTokens[automation.id] == expected else { return nil }
+        } else {
+            guard matches.isEmpty else { return nil }
+        }
+        // No await between comparison and the existing synchronous atomic
+        // write. Return a fresh token only when persistence succeeds.
+        guard write(automation, in: items) else { return nil }
+        return mutationTokens[automation.id]
+    }
+
+    private func write(_ automation: Automation, in previous: [Automation]) -> Bool {
+        var items = previous
         if let idx = items.firstIndex(where: { $0.id == automation.id }) {
             items[idx] = automation
         } else {
             items.insert(automation, at: 0)
         }
-        return persist(items)
+        guard persist(items) else { return false }
+        mutationTokens[automation.id] = UUID()
+        return true
     }
 
     public func setActive(_ id: String, active: Bool) async -> Bool {
@@ -57,12 +90,16 @@ public actor FileBackedAutomationRepository: AutomationRepository {
             copy.status = active ? .active : .paused
             return copy
         }
-        return persist(items)
+        guard persist(items) else { return false }
+        mutationTokens[id] = UUID()
+        return true
     }
 
     public func deleteLocalRecord(_ id: String) async -> Bool {
         guard let items = load(), items.contains(where: { $0.id == id }) else { return false }
-        return persist(items.filter { $0.id != id })
+        guard persist(items.filter { $0.id != id }) else { return false }
+        mutationTokens.removeValue(forKey: id)
+        return true
     }
 
     // MARK: - dosya G/Ç

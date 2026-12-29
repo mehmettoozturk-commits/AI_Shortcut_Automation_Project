@@ -163,6 +163,175 @@ final class HTTPBackedPlannerTests: XCTestCase {
         XCTAssertEqual(draft.missing.first?.options, ["Sabah", "Akşam"])
     }
 
+    /// The actual backend can return a not-yet-validated battery clarification
+    /// with null level. Local UI answers must resolve that typed parameter,
+    /// not just mark an answer string before offering setup.
+    private func batteryClarificationFixture(optional: Bool = false, levelJSON: String = "null",
+        conditionJSON: String = "\"below\"", answersJSON: String = "{}",
+        requireMissing: Bool = true) async throws -> (BuilderMachine, InMemoryAutomationRepository, FakeTransport, MockShortcutsHandoff) {
+        let response = jsonData("""
+        {
+          "status": "needs_clarification",
+          "question": { "id": "battery_level", "kind": "trigger", "question": "Pil yüzde kaça düşünce?", "options": ["%10", "%20", "%30"], "optional": \(optional) },
+          "conversation": {
+            "lastMissingField": "battery_level",
+            "currentPlan": {
+              "name": "Bildirim gönderir",
+              "trigger": { "type": "ios.battery.falls_below", "device": null, "params": { "level": \(levelJSON), "condition": \(conditionJSON) } },
+              "steps": [ { "type": "ios.notification.show" } ],
+              "missing": [ { "id": "battery_level", "kind": "trigger", "question": "Pil yüzde kaça düşünce?", "options": ["%10", "%20", "%30"], "optional": \(optional) } ],
+              "answers": \(answersJSON)
+            }
+          }
+        }
+        """)
+        let registry = try makeRegistry()
+        let transport = FakeTransport(responses: [PlanHTTPResult(statusCode: 200, body: response)])
+        let permissions = MockPermissionService(granted: [], autoGrant: false)
+        let repo = InMemoryAutomationRepository()
+        let handoff = MockShortcutsHandoff()
+        let machine = BuilderMachine(registry: registry,
+            planner: HTTPBackedPlanner(transport: transport, permissions: permissions),
+            permissions: permissions, setup: TemplateBackedSetupService(registry: registry),
+            shortcutsHandoff: handoff, repository: repo,
+            device: DeviceContext(osVersion: 27, hasCarPlay: nil))
+        await machine.open(); machine.setText("Pil düşünce bana haber ver.")
+        await machine.submit(); await machine.confirmUnderstanding()
+        if requireMissing {
+            guard case .missingInfo(_, let question) = machine.step, question.id == "battery_level" else {
+                XCTFail("Fixture did not reach battery clarification")
+                throw NSError(domain: "battery fixture", code: 1)
+            }
+        }
+        return (machine, repo, transport, handoff)
+    }
+
+    func testBatteryClarificationResolvesTypedLevelBeforePreviewAndSetup() async throws {
+        let (machine, repo, transport, handoff) = try await batteryClarificationFixture()
+        await machine.answerMissingInfo("%20")
+        guard case .previewConfirm(let draft, _, _) = machine.step else { return XCTFail("resolved preview expected") }
+        XCTAssertEqual(draft.trigger.params?["level"]?.value as? Int, 20)
+        XCTAssertEqual(draft.trigger.params?["condition"]?.value as? String, "below")
+        XCTAssertEqual(try makeRegistry().triggerDescription(draft.trigger), "Pil %20 altına düşünce")
+        await machine.create()
+        await machine.prepareHandoff()
+        let unopened = await handoff.openedURLs
+        XCTAssertTrue(unopened.isEmpty)
+        let pending = await repo.list()
+        XCTAssertEqual(pending.first?.installStatus, .pendingUser)
+        XCTAssertEqual(pending.first?.trigger.params?["level"]?.value as? Int, 20)
+        let requestCount = await transport.receivedBodies.count
+        XCTAssertEqual(requestCount, 1, "no live or second planner operation for local clarification")
+    }
+
+    func testBatteryClarificationInvalidAnswerCannotPublishPreviewOrPendingRecord() async throws {
+        let (machine, repo, _, handoff) = try await batteryClarificationFixture()
+        for invalid in ["%101", "-1", "20.5", "abc", "", "20 ve 30", "２０", "20\n", "%\t20", "2\u{200B}0", "+20", "true", "yüzde20", "%20%"] {
+            await machine.answerMissingInfo(invalid)
+            guard case .missingInfo(let draft, let question) = machine.step else {
+                return XCTFail("invalid answer must remain unresolved: \(invalid)")
+            }
+            XCTAssertEqual(question.id, "battery_level")
+            XCTAssertNil(draft.answers["battery_level"])
+            await machine.create()
+            let records = await repo.list()
+            let opened = await handoff.openedURLs
+            XCTAssertTrue(records.isEmpty)
+            XCTAssertTrue(opened.isEmpty)
+        }
+    }
+
+    func testBatteryAnswerValidationAppearsOnlyAfterRejectAndClearsOnFreshFlow() async throws {
+        let (machine, repo, _, handoff) = try await batteryClarificationFixture()
+        XCTAssertNil(machine.batteryAnswerValidationMessage)
+        await machine.answerMissingInfo("%101")
+        XCTAssertEqual(machine.batteryAnswerValidationMessage, "0–100 arasında bir tam sayı gir.")
+        machine.clearBatteryAnswerValidation()
+        XCTAssertNil(machine.batteryAnswerValidationMessage)
+        await machine.answerMissingInfo("20.5")
+        XCTAssertNotNil(machine.batteryAnswerValidationMessage)
+        await machine.answerMissingInfo("%20")
+        XCTAssertNil(machine.batteryAnswerValidationMessage)
+        guard case .previewConfirm = machine.step else { return XCTFail("valid answer did not preview") }
+        machine.edit()
+        XCTAssertNil(machine.batteryAnswerValidationMessage)
+        await machine.answerMissingInfo("-1")
+        XCTAssertNotNil(machine.batteryAnswerValidationMessage)
+        await machine.close()
+        XCTAssertNil(machine.batteryAnswerValidationMessage)
+        await machine.open()
+        XCTAssertNil(machine.batteryAnswerValidationMessage)
+        let records = await repo.list(); let opened = await handoff.openedURLs
+        XCTAssertTrue(records.isEmpty); XCTAssertTrue(opened.isEmpty)
+    }
+
+    func testBatteryClarificationCanonicalBoundsAndReanswer() async throws {
+        let (machine, _, _, _) = try await batteryClarificationFixture()
+        for (answer, expected) in [("0", 0), ("% 100", 100), (" YÜZDE 30 ", 30), ("%20", 20)] {
+            await machine.answerMissingInfo(answer)
+            guard case .previewConfirm(let draft, _, _) = machine.step else { return XCTFail("canonical answer rejected") }
+            XCTAssertEqual(draft.trigger.params?["level"]?.value as? Int, expected)
+            XCTAssertEqual(draft.trigger.params?["condition"]?.value as? String, "below")
+            machine.edit()
+            guard case .missingInfo(let reopened, _) = machine.step else { return XCTFail("answer edit must reopen question") }
+            XCTAssertNil(reopened.answers["battery_level"])
+        }
+    }
+
+    func testBatteryClarificationCannotSkipRequiredLevelEvenIfMarkedOptional() async throws {
+        let (machine, repo, _, handoff) = try await batteryClarificationFixture(optional: true)
+        await machine.skipMissingInfo()
+        guard case .missingInfo(let draft, let question) = machine.step else {
+            return XCTFail("required battery level cannot be skipped")
+        }
+        XCTAssertEqual(question.id, "battery_level")
+        XCTAssertNil(draft.answers["battery_level"])
+        await machine.create()
+        let records = await repo.list(); let opened = await handoff.openedURLs
+        XCTAssertTrue(records.isEmpty); XCTAssertTrue(opened.isEmpty)
+    }
+
+    func testBatteryClarificationPreansweredNullOrMismatchRequiresFreshAnswer() async throws {
+        for levelJSON in ["null", "10", "20.5", "true", "\"20\"", "101"] {
+            let (machine, repo, _, handoff) = try await batteryClarificationFixture(levelJSON: levelJSON,
+                answersJSON: #"{"battery_level":"%20"}"#, requireMissing: false)
+            guard case .missingInfo(let draft, let question) = machine.step else {
+                return XCTFail("unmatched preanswered level must reopen question: \(levelJSON)")
+            }
+            XCTAssertEqual(question.id, "battery_level")
+            XCTAssertNil(draft.answers["battery_level"])
+            await machine.create()
+            let before = await repo.list(); let unopened = await handoff.openedURLs
+            XCTAssertTrue(before.isEmpty); XCTAssertTrue(unopened.isEmpty)
+            await machine.answerMissingInfo("%30")
+            guard case .previewConfirm(let resolved, _, _) = machine.step else { return XCTFail("fresh explicit answer should repair level") }
+            XCTAssertEqual(resolved.trigger.params?["level"]?.value as? Int, 30)
+        }
+    }
+
+    func testBatteryClarificationInvalidConditionCannotReachPreviewOrCreate() async throws {
+        for conditionJSON in ["null", "\"equals\"", "true", "\"unsupported\""] {
+            let (machine, repo, _, handoff) = try await batteryClarificationFixture(levelJSON: "20", conditionJSON: conditionJSON,
+                answersJSON: #"{"battery_level":"%20"}"#, requireMissing: false)
+            guard case .validationBlocked = machine.step else { return XCTFail("invalid condition must be blocked") }
+            await machine.create(); await machine.prepareHandoff()
+            let records = await repo.list(); let opened = await handoff.openedURLs
+            XCTAssertTrue(records.isEmpty); XCTAssertTrue(opened.isEmpty)
+        }
+    }
+
+    func testBatteryClarificationConsistentTypedAnswerStillRequiresExplicitCreate() async throws {
+        let (machine, repo, _, handoff) = try await batteryClarificationFixture(levelJSON: "20", conditionJSON: "\"above\"",
+            answersJSON: #"{"battery_level":"%20"}"#, requireMissing: false)
+        guard case .previewConfirm(let draft, _, _) = machine.step else { return XCTFail("consistent typed answer may preview") }
+        XCTAssertEqual(try makeRegistry().triggerDescription(draft.trigger), "Pil %20 üstüne çıkınca")
+        let before = await repo.list(); XCTAssertTrue(before.isEmpty)
+        await machine.create()
+        let records = await repo.list(); let opened = await handoff.openedURLs
+        XCTAssertEqual(records.first?.installStatus,.pendingUser)
+        XCTAssertTrue(opened.isEmpty)
+    }
+
     // MARK: - Test C — çok turlu düzeltme: yalnızca araç değişmeli
     // En kritik doğrulama: HTTPBackedPlanner her turda YALNIZCA son
     // cümleyi değil, bir önceki yanıttan aldığı `conversation`'ı AYNEN

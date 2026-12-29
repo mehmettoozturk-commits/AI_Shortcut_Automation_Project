@@ -10,6 +10,7 @@ import Foundation
 
 public actor InMemoryAutomationRepository: AutomationRepository {
     private var items: [Automation]
+    private var mutationTokens: [String: UUID] = [:]
 
     public init(seed: [Automation] = []) {
         self.items = seed
@@ -23,12 +24,36 @@ public actor InMemoryAutomationRepository: AutomationRepository {
     /// `create()`'te erken bir kayıt oluşturup aynı id'yi akış boyunca
     /// güncellediği için bu düzeltme zorunlu hale geldi.
     @discardableResult public func save(_ automation: Automation) async -> Bool {
+        write(automation)
+        return true
+    }
+
+    public func snapshot(_ id: String) async -> AutomationRecordSnapshot? {
+        let matches = items.filter { $0.id == id }
+        guard matches.count == 1, let record = matches.first else { return nil }
+        let token = mutationTokens[id] ?? UUID()
+        mutationTokens[id] = token
+        return AutomationRecordSnapshot(record: record, mutationToken: token)
+    }
+
+    public func compareAndSave(_ automation: Automation, expected: UUID?) async -> UUID? {
+        let matches = items.filter { $0.id == automation.id }
+        if let expected {
+            guard matches.count == 1, mutationTokens[automation.id] == expected else { return nil }
+        } else {
+            guard matches.isEmpty else { return nil }
+        }
+        write(automation)
+        return mutationTokens[automation.id]
+    }
+
+    private func write(_ automation: Automation) {
         if let idx = items.firstIndex(where: { $0.id == automation.id }) {
             items[idx] = automation
         } else {
             items.insert(automation, at: 0)
         }
-        return true
+        mutationTokens[automation.id] = UUID()
     }
 
     public func setActive(_ id: String, active: Bool) async -> Bool {
@@ -39,12 +64,14 @@ public actor InMemoryAutomationRepository: AutomationRepository {
             copy.status = active ? .active : .paused
             return copy
         }
+        mutationTokens[id] = UUID()
         return true
     }
 
     public func deleteLocalRecord(_ id: String) async -> Bool {
         guard items.contains(where: { $0.id == id }) else { return false }
         items.removeAll { $0.id == id }
+        mutationTokens.removeValue(forKey: id)
         return true
     }
 }

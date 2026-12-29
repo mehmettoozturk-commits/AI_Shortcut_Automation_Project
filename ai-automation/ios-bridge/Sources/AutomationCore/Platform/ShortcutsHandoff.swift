@@ -26,6 +26,22 @@
 
 import Foundation
 
+/// Only the exact universal-link shape present in the reviewed bundled
+/// registry is supported. Check raw ASCII before Foundation normalization;
+/// no URL wrapping, alternate host, credentials, port, escaping, extra path,
+/// query or fragment. This validates the handoff destination, not the remote
+/// shortcut's contents or whether the user installed it.
+enum ShortcutTemplateURL {
+    static func validated(_ raw: String) -> URL? {
+        let prefix = "https://www.icloud.com/shortcuts/".utf8
+        let bytes = raw.utf8
+        guard bytes.count == prefix.count + 32, bytes.starts(with: prefix),
+              bytes.dropFirst(prefix.count).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let url = URL(string: raw), url.absoluteString == raw else { return nil }
+        return url
+    }
+}
+
 /// Kullanıcıyı Apple'ın kendi Shortcuts arayüzüne aktarır.
 ///
 /// `open(_:)`'ın dönüş değeri YALNIZCA şunu söyler: iOS bu URL şemasını
@@ -71,8 +87,9 @@ public struct UIKitShortcutsHandoff: ShortcutsHandoff {
     public init() {}
 
     public func open(_ url: URL) async -> Bool {
-        await withCheckedContinuation { continuation in
-            UIApplication.shared.open(url, options: [:]) { success in
+        guard let approved = ShortcutTemplateURL.validated(url.absoluteString) else { return false }
+        return await withCheckedContinuation { continuation in
+            UIApplication.shared.open(approved, options: [:]) { success in
                 continuation.resume(returning: success)
             }
         }

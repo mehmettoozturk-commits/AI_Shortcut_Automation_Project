@@ -18,7 +18,14 @@ import Combine
 
 @MainActor
 public final class BuilderMachine: ObservableObject {
-    @Published public private(set) var step: BuilderStep = .idle
+    @Published public private(set) var step: BuilderStep = .idle {
+        didSet { clearBatteryAnswerValidation() }
+    }
+    // Presentation only. No effect on draft validity, permissions or setup.
+    @Published public private(set) var batteryAnswerValidationMessage: String?
+    public func clearBatteryAnswerValidation() {
+        if batteryAnswerValidationMessage != nil { batteryAnswerValidationMessage = nil }
+    }
     @Published public private(set) var plannerFailure: PlannerError?
     private var planningGeneration = UUID()
     private var activePlanning: UUID?
@@ -52,8 +59,75 @@ public final class BuilderMachine: ObservableObject {
     /// kayda güncelleme (upsert) yapmak için taşınır — `pendingHandoff`
     /// ile aynı patern, `BuilderStep`'in şeklini bozmamak için private.
     private var currentAutomationId: String?
+    private var currentMutationToken: UUID?
     private var currentCreatedAt: Date?
     private var revisionSource: (id: String, version: Int)?
+
+    // Setup work owns one immutable attempt until its asynchronous worker
+    // drains. Closing/reopening invalidates publication, not the in-flight
+    // worker; another setup must not race its persistent record.
+    private enum SetupStage: Equatable {
+        case idle, capturing, understanding, blocked, unsupported, missing
+        case preview, setup, importReady, waiting, linking, failed, installed, success
+    }
+    private struct SetupAttempt {
+        let token: UUID
+        let generation: UUID
+        let recordID: String?
+        let targetID: String?
+        let stage: SetupStage
+    }
+    private var activeSetup: SetupAttempt?
+    private var flowTransition: UUID?
+    private var revisionTransitionTarget: String?
+
+    private var setupStage: SetupStage {
+        switch step {
+        case .idle: return .idle
+        case .capturing: return .capturing
+        case .understanding: return .understanding
+        case .validationBlocked: return .blocked
+        case .unsupported: return .unsupported
+        case .missingInfo: return .missing
+        case .previewConfirm: return .preview
+        case .setup: return .setup
+        case .userAssistedImport: return .importReady
+        case .waitingForUser: return .waiting
+        case .linkingTrigger: return .linking
+        case .setupFailed: return .failed
+        case .installed: return .installed
+        case .success: return .success
+        }
+    }
+
+    private func beginSetup(targetID: String? = nil) -> SetupAttempt? {
+        guard activeSetup == nil, flowTransition == nil else { return nil }
+        let attempt = SetupAttempt(token: UUID(), generation: planningGeneration,
+            recordID: currentAutomationId, targetID: targetID ?? currentAutomationId,
+            stage: setupStage)
+        activeSetup = attempt
+        return attempt
+    }
+
+    private func owns(_ attempt: SetupAttempt) -> Bool {
+        activeSetup?.token == attempt.token &&
+        planningGeneration == attempt.generation &&
+        currentAutomationId == attempt.recordID &&
+        setupStage == attempt.stage && flowTransition == nil
+    }
+
+    private func finishSetup(_ attempt: SetupAttempt) {
+        if activeSetup?.token == attempt.token { activeSetup = nil }
+    }
+
+    /// A user-owned detail mutation revokes the matching setup's UI/external
+    /// handoff authority immediately, before the repository operation awaits.
+    /// The repository token is retained so stale writes still fail closed.
+    public func invalidateSetupForRecord(_ id: String) {
+        guard activeSetup?.targetID == id || currentAutomationId == id || revisionTransitionTarget == id else { return }
+        invalidatePlanning()
+        pendingHandoff = nil
+    }
 
     public init(
         registry: CapabilityRegistry,
@@ -85,9 +159,13 @@ public final class BuilderMachine: ObservableObject {
 
     public func open(prefillText: String = "") async {
         let ticket = invalidatePlanning()
+        flowTransition = ticket
+        revisionTransitionTarget = nil
+        defer { if flowTransition == ticket { flowTransition = nil } }
         persistenceMessage = nil
         plannerFailure = nil
         currentAutomationId = nil
+        currentMutationToken = nil
         currentCreatedAt = nil
         revisionSource = nil
         pendingHandoff = nil
@@ -100,9 +178,18 @@ public final class BuilderMachine: ObservableObject {
     /// record and any Shortcuts artifact remain untouched.
     public func openRevision(of id: String) async -> Bool {
         let ticket = invalidatePlanning()
+        flowTransition = ticket
+        revisionTransitionTarget = id
+        defer {
+            if flowTransition == ticket {
+                flowTransition = nil
+                revisionTransitionTarget = nil
+            }
+        }
         guard let original = await repository.list().first(where: { $0.id == id }),
               original.installStatus == .installed, planningGeneration == ticket else { return false }
         currentAutomationId = nil
+        currentMutationToken = nil
         currentCreatedAt = nil
         pendingHandoff = nil
         revisionSource = (original.id, original.version)
@@ -121,9 +208,13 @@ public final class BuilderMachine: ObservableObject {
     /// sonraki `create()` YENİ bir kayıt üretsin.
     public func close() async {
         let ticket = invalidatePlanning()
+        flowTransition = ticket
+        revisionTransitionTarget = nil
+        defer { if flowTransition == ticket { flowTransition = nil } }
         persistenceMessage = nil
         plannerFailure = nil
         currentAutomationId = nil
+        currentMutationToken = nil
         currentCreatedAt = nil
         revisionSource = nil
         pendingHandoff = nil
@@ -133,7 +224,7 @@ public final class BuilderMachine: ObservableObject {
     }
 
     public func setText(_ text: String) {
-        guard case .capturing(let previous, let draft, _) = step else { return }
+        guard flowTransition == nil, case .capturing(let previous, let draft, _) = step else { return }
         if previous != text { invalidatePlanning() }
         step = .capturing(text: text, draft: draft, notUnderstood: false)
     }
@@ -141,7 +232,7 @@ public final class BuilderMachine: ObservableObject {
     // MARK: - capturing -> understanding | unsupported
 
     public func submit() async {
-        guard case .capturing(let text, let existingDraft, _) = step,
+        guard flowTransition == nil, case .capturing(let text, let existingDraft, _) = step,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
 
@@ -149,6 +240,13 @@ public final class BuilderMachine: ObservableObject {
         activePlanning = ticket
         defer { if activePlanning == ticket { activePlanning = nil } }
         plannerFailure = nil
+        // No network, capability IDs, setup or draft for this exact unsupported
+        // first-turn request. Revisions and all other requests keep the planner.
+        if existingDraft == nil, ManualNetworkSetupGuidance.matches(text) {
+            plannerFailure = .manualNetworkSetupRequired
+            step = .capturing(text: text, draft: nil, notUnderstood: true)
+            return
+        }
         let result = await planner.plan(text: text, existingDraft: existingDraft)
         guard planningGeneration == ticket else { return }
         if case .notUnderstood = result, let httpPlanner = planner as? HTTPBackedPlanner {
@@ -218,6 +316,22 @@ public final class BuilderMachine: ObservableObject {
     public func answerMissingInfo(_ answer: String) async {
         guard case .missingInfo(let draft, let question) = step else { return }
         var updated = draft
+        // The HTTP clarification response carries an unresolved typed plan;
+        // this screen handles answers locally, not via backend clarification.
+        // A battery answer must resolve the actual trigger parameter before
+        // preview/setup. Merely filling `answers` leaves an invalid trigger.
+        if question.id == "battery_level" {
+            guard question.kind == .trigger,
+                  draft.trigger.type == "ios.battery.falls_below" else { return }
+            guard let level = Self.batteryAnswerLevel(answer) else {
+                batteryAnswerValidationMessage = "0–100 arasında bir tam sayı gir."
+                return
+            }
+            clearBatteryAnswerValidation()
+            var params = updated.trigger.params ?? [:]
+            params["level"] = AnyCodable(level)
+            updated.trigger.params = params
+        }
         updated.answers[question.id] = answer
         if question.kind == .deviceOrPerson {
             updated.trigger.device = answer
@@ -230,20 +344,87 @@ public final class BuilderMachine: ObservableObject {
         await advance(after: updated)
     }
 
+    /// Same bounded decimal percentage semantics as backend clarification,
+    /// deliberately ASCII digits/ordinary spaces only. Never accept an
+    /// ambiguous phrase, Unicode lookalike, decimal, sign or control text.
+    private static func batteryAnswerLevel(_ answer: String) -> Int? {
+        let spaces = CharacterSet(charactersIn: " ")
+        var digits = answer.trimmingCharacters(in: spaces)
+        if digits.hasPrefix("%") {
+            digits = String(digits.dropFirst()).trimmingCharacters(in: spaces)
+        } else if digits.lowercased().hasPrefix("yüzde ") {
+            digits = String(digits.dropFirst(5)).trimmingCharacters(in: spaces)
+        }
+        let bytes = digits.utf8
+        guard (1...3).contains(bytes.count), bytes.allSatisfy({ (48...57).contains($0) }),
+              let level = Int(digits), (0...100).contains(level) else { return nil }
+        return level
+    }
+
     /// "Şimdilik geç" — yalnızca opsiyonel sorularda (§7.4).
     public func skipMissingInfo() async {
-        guard case .missingInfo(let draft, let question) = step, question.optional else { return }
+        guard case .missingInfo(let draft, let question) = step, question.optional,
+              question.id != "battery_level" else { return }
         var updated = draft
         updated.answers[question.id] = ""
         await advance(after: updated)
     }
 
-    private func advance(after draft: DraftAutomationPlan) async {
+    /// A backend clarification's `answers` is untrusted until it agrees
+    /// with the actual battery trigger. Correctly typed complete plans keep
+    /// their explicit preview/create path; contradictory preanswers reopen
+    /// the existing question, never synthesize a level from backend text.
+    private static func batteryDraftForSetup(_ supplied: DraftAutomationPlan) -> DraftAutomationPlan? {
+        guard supplied.trigger.type == "ios.battery.falls_below" else { return supplied }
+        guard let condition = supplied.trigger.params?["condition"]?.value as? String,
+              condition == "below" || condition == "above" else { return nil }
+        let level: Int?
+        if let value = supplied.trigger.params?["level"]?.value, type(of: value) == Int.self,
+           let number = value as? Int, (0...100).contains(number) {
+            level = number
+        } else if let value = supplied.trigger.params?["level"]?.value, type(of: value) == Double.self,
+                  let number = value as? Double, number.isFinite,
+                  (0...100).contains(number), number.rounded() == number {
+            level = Int(number)
+        } else { level = nil }
+
+        let questions = supplied.missing.indices.filter { supplied.missing[$0].id == "battery_level" }
+        guard questions.count <= 1 else { return nil }
+        if let index = questions.first {
+            guard supplied.missing[index].kind == .trigger else { return nil }
+            var draft = supplied
+            draft.missing[index].optional = false
+            let answered = supplied.answers["battery_level"].flatMap(batteryAnswerLevel)
+            if level == nil || answered != level {
+                draft.answers.removeValue(forKey: "battery_level")
+                // Do not carry stale typed values into the reopened question.
+                draft.trigger.params?.removeValue(forKey: "level")
+            }
+            return draft
+        }
+        // A malformed plan without a recoverable question must fail closed.
+        guard let level else { return nil }
+        if let answer = supplied.answers["battery_level"], batteryAnswerLevel(answer) != level { return nil }
+        return supplied
+    }
+
+    private static func invalidBatteryDraft(_ draft: DraftAutomationPlan) -> BuilderStep {
+        .validationBlocked(draft: draft, explanations: ["Pil yüzdesi veya koşulu eksik ya da geçersiz. Planı düzeltmeden kurulum yapma."])
+    }
+
+    private func advance(after suppliedDraft: DraftAutomationPlan) async {
+        guard let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
+        guard let draft = Self.batteryDraftForSetup(suppliedDraft) else {
+            step = Self.invalidBatteryDraft(suppliedDraft)
+            return
+        }
         if let question = Self.nextMissingInfoQuestion(draft) {
             step = .missingInfo(draft: draft, question: question)
             return
         }
         let missingPermissions = await computeMissingPermissions(draft)
+        guard owns(attempt) else { return }
         step = .previewConfirm(draft: draft, missingPermissions: missingPermissions, disclosures: disclosures(for: draft))
     }
 
@@ -264,6 +445,7 @@ public final class BuilderMachine: ObservableObject {
     /// Düzenle — son eksik bilgi sorusuna, yoksa understanding'e döner.
     public func edit() {
         guard case .previewConfirm(let draft, _, _) = step else { return }
+        invalidatePlanning()
         let answered = draft.missing.filter { draft.answers[$0.id] != nil }
         if let last = answered.last {
             var reopened = draft
@@ -285,32 +467,53 @@ public final class BuilderMachine: ObservableObject {
     /// kaydın id'si (`currentAutomationId`) akış boyunca taşınır;
     /// sonraki her geçiş AYNI kaydı GÜNCELLER (upsert).
     public func create() async {
-        guard case .previewConfirm(let draft, _, _) = step else { return }
-        // Önizleme açıldıktan sonra kullanıcı Ayarlar'dan izni kaldırabilir.
-        // Eski snapshot'a güvenmek, izin yokken pending kurulum yaratır.
-        for permission in await computeMissingPermissions(draft) {
+        guard case .previewConfirm(let suppliedDraft, _, _) = step,
+              activeSetup == nil, flowTransition == nil else { return }
+        guard let draft = Self.batteryDraftForSetup(suppliedDraft) else {
+            step = Self.invalidBatteryDraft(suppliedDraft)
+            return
+        }
+        if draft.trigger.type == "ios.battery.falls_below",
+           let question = Self.nextMissingInfoQuestion(draft) {
+            step = .missingInfo(draft: draft, question: question)
+            return
+        }
+        let id = currentAutomationId ?? idGenerator()
+        currentAutomationId = id
+        currentCreatedAt = currentCreatedAt ?? now()
+        guard let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
+
+        let missing = await computeMissingPermissions(draft)
+        guard owns(attempt) else { return }
+        for permission in missing {
+            guard owns(attempt) else { return }
             let granted = await permissions.request(permission)
+            guard owns(attempt) else { return }
             if !granted {
                 let stillMissing = await computeMissingPermissions(draft)
+                guard owns(attempt) else { return }
                 step = .previewConfirm(draft: draft, missingPermissions: stillMissing, disclosures: disclosures(for: draft))
                 return
             }
         }
         let stillMissing = await computeMissingPermissions(draft)
+        guard owns(attempt) else { return }
         guard stillMissing.isEmpty else {
             step = .previewConfirm(draft: draft, missingPermissions: stillMissing, disclosures: disclosures(for: draft))
             return
         }
         let setupKind = resolveSetupKind(draft)
-        let id = currentAutomationId ?? idGenerator()
-        currentAutomationId = id
-        currentCreatedAt = currentCreatedAt ?? now()
         let pending = buildAutomation(draft, setup: setupKind, installStatus: .pendingUser, id: id, progress: .setup)
-        guard await saveRequired(pending) else { return }
-        if await repository.list().contains(where: { $0.id == id }) {
-            await recordActivity(.automationCreated, source: .appObserved, for: pending, eventId: "created-\(id)")
+        guard await saveRequired(pending, attempt: attempt), owns(attempt) else { return }
+        let exists = await repository.list().contains(where: { $0.id == id })
+        guard owns(attempt) else { return }
+        if exists {
+            await recordActivity(.automationCreated, source: .appObserved, for: pending, eventId: "created-\(id)", attempt: attempt)
+            guard owns(attempt) else { return }
             if pending.sourceAutomationId != nil {
-                await recordActivity(.revisionCreated, source: .appObserved, for: pending, eventId: "revision-\(id)")
+                await recordActivity(.revisionCreated, source: .appObserved, for: pending, eventId: "revision-\(id)", attempt: attempt)
+                guard owns(attempt) else { return }
             }
         }
         step = .setup(draft: draft, setup: setupKind)
@@ -320,13 +523,21 @@ public final class BuilderMachine: ObservableObject {
     /// Shortcuts installation occurs; old records without a checkpoint start
     /// at the safe setup entrance.
     public func resumePending(_ id: String) async -> Bool {
-        guard await repository.storageState() == .ready else {
+        guard activeSetup == nil, flowTransition == nil else { return false }
+        invalidatePlanning()
+        guard let attempt = beginSetup(targetID: id) else { return false }
+        defer { finishSetup(attempt) }
+        let storage = await repository.storageState()
+        guard owns(attempt) else { return false }
+        guard storage == .ready else {
             persistenceMessage = "Otomasyon kayıtları okunamıyor. Veri korunuyor; kurtarma gerekiyor."
             return false
         }
-        guard let automation = await repository.list().first(where: { $0.id == id }),
+        let snapshot = await repository.snapshot(id)
+        guard owns(attempt), let snapshot else { return false }
+        let automation = snapshot.record
+        guard automation.id == id, automation.userId == AccountState.localAutomationOwnerID,
               automation.installStatus == .pendingUser, automation.status == .active else { return false }
-        persistenceMessage = nil
         let draft = DraftAutomationPlan(name: automation.name, trigger: automation.trigger, steps: automation.workflow)
         let resolved = resolveSetupKind(draft)
         let setupKind: SetupKind
@@ -339,27 +550,41 @@ public final class BuilderMachine: ObservableObject {
         } else {
             setupKind = .userAssistedImport
         }
-        currentAutomationId = automation.id
-        currentCreatedAt = automation.createdAt
-        revisionSource = automation.sourceAutomationId.map { ($0, max(1, automation.version - 1)) }
-        pendingHandoff = nil
         await planner.resetConversation()
+        guard owns(attempt) else { return false }
+        let nextStep: BuilderStep
+        var nextHandoff: (url: URL, suggestedName: String)?
         switch automation.setupProgress ?? .setup {
         case .setup:
-            step = .setup(draft: draft, setup: setupKind)
+            nextStep = .setup(draft: draft, setup: setupKind)
         case .importReady:
-            switch await setup.prepare(draft) {
+            let prepared = await setup.prepare(draft)
+            guard owns(attempt) else { return false }
+            switch prepared {
             case .ready(let url, let suggestedName):
-                pendingHandoff = (url, suggestedName)
-                step = .userAssistedImport(draft: draft, setup: setupKind)
+                nextHandoff = (url, suggestedName)
+                nextStep = .userAssistedImport(draft: draft, setup: setupKind)
             case .noTemplateAvailable(let reason):
-                step = .setupFailed(draft: draft, setup: setupKind, reason: reason)
+                nextStep = .setupFailed(draft: draft, setup: setupKind, reason: reason)
             }
         case .waitingForUser:
-            step = .waitingForUser(draft: draft, setup: setupKind)
+            nextStep = .waitingForUser(draft: draft, setup: setupKind)
         case .linkingTrigger:
-            step = .linkingTrigger(draft: draft, setup: setupKind, steps: triggerLinkingSteps(draft))
+            nextStep = .linkingTrigger(draft: draft, setup: setupKind, steps: triggerLinkingSteps(draft))
         }
+        // Refuse a stale resumed UI after any observed mutation. A subsequent
+        // setup transition additionally requires this exact token in the
+        // repository's atomic compare+save, not a separate reread.
+        let latest = await repository.snapshot(id)
+        guard owns(attempt), automation.id == attempt.targetID,
+              latest?.mutationToken == snapshot.mutationToken else { return false }
+        persistenceMessage = nil
+        currentAutomationId = automation.id
+        currentMutationToken = snapshot.mutationToken
+        currentCreatedAt = automation.createdAt
+        revisionSource = automation.sourceAutomationId.map { ($0, max(1, automation.version - 1)) }
+        pendingHandoff = nextHandoff
+        step = nextStep
         return true
     }
 
@@ -368,14 +593,19 @@ public final class BuilderMachine: ObservableObject {
     /// kaydedilmişti) — bu bir veri/içerik eksikliği, kesin bir
     /// başarısızlık değil (bkz. docs/capabilities.md açık iş #7).
     public func prepareHandoff() async {
-        guard case .setup(let draft, let setupKind) = step else { return }
-        switch await setup.prepare(draft) {
+        guard case .setup(let draft, let setupKind) = step,
+              currentAutomationId != nil, let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
+        let prepared = await setup.prepare(draft)
+        guard owns(attempt) else { return }
+        switch prepared {
         case .noTemplateAvailable(let reason):
             pendingHandoff = nil
             step = .setupFailed(draft: draft, setup: setupKind, reason: reason)
         case .ready(let url, let suggestedName):
+            guard await savePending(draft, setup: setupKind, progress: .importReady, attempt: attempt),
+                  owns(attempt) else { return }
             pendingHandoff = (url, suggestedName)
-            guard await savePending(draft, setup: setupKind, progress: .importReady) else { return }
             step = .userAssistedImport(draft: draft, setup: setupKind)
         }
     }
@@ -390,25 +620,35 @@ public final class BuilderMachine: ObservableObject {
     /// `waiting_for_user` yine kullanıcıya sormak zorunda.
     public func handOffToShortcuts() async {
         guard case .userAssistedImport(let draft, let setupKind) = step,
-              let handoff = pendingHandoff
+              let handoff = pendingHandoff, let id = currentAutomationId,
+              let attempt = beginSetup()
         else { return }
-        // Persist before opening another app: retrying a failed write must
-        // never repeat an external handoff implicitly.
-        guard await savePending(draft, setup: setupKind, progress: .waitingForUser) else { return }
+        defer { finishSetup(attempt) }
+        // Persist before opening another app. Once committed, an uncertain
+        // handoff is not implicitly replayed, even if this view is closed.
+        guard await savePending(draft, setup: setupKind, progress: .waitingForUser, attempt: attempt),
+              owns(attempt) else { return }
+        pendingHandoff = nil
         let opened = await shortcutsHandoff.open(handoff.url)
+        guard owns(attempt) else { return }
         guard opened else {
-            // OS'un URL'i açamaması GERÇEKTEN bilinen bir hata (örn.
-            // Shortcuts kurulu değil) — kayıt `.failed` olarak güncellenir.
-            if let id = currentAutomationId {
-                let failed = buildAutomation(draft, setup: setupKind, installStatus: .failed, id: id)
-                guard await saveRequired(failed) else { return }
-            }
-            step = .setupFailed(draft: draft, setup: setupKind, reason: "Kestirmeler uygulaması açılamadı.")
+            let failed = buildAutomation(draft, setup: setupKind, installStatus: .failed, id: id)
+            let failureRecorded = await saveRequired(failed, attempt: attempt)
+            guard owns(attempt) else { return }
+            // The URL was consumed at the committed pre-dispatch checkpoint.
+            // A known false open is still a failure even when its status
+            // cannot be saved; never restore the old handoff or its checkpoint.
+            let reason = failureRecorded
+                ? "Kestirmeler uygulaması açılamadı."
+                : "Kestirmeler uygulaması açılamadı. Başarısızlık durumu kaydedilemedi; önce kayıt sorununu giderip tekrar dene."
+            step = .setupFailed(draft: draft, setup: setupKind, reason: reason)
             return
         }
-        if let id = currentAutomationId,
-           let automation = await repository.list().first(where: { $0.id == id }) {
-            await recordActivity(.setupHandoffOpened, source: .appObserved, for: automation)
+        let automation = await repository.list().first(where: { $0.id == id })
+        guard owns(attempt) else { return }
+        if let automation {
+            await recordActivity(.setupHandoffOpened, source: .appObserved, for: automation, attempt: attempt)
+            guard owns(attempt) else { return }
         }
         step = .waitingForUser(draft: draft, setup: setupKind)
     }
@@ -418,8 +658,11 @@ public final class BuilderMachine: ObservableObject {
     /// BAĞLANDIĞI anlamına GELMEZ — o programatik değil. Bu yüzden
     /// `installed`'a değil `linkingTrigger`'a geçilir.
     public func confirmShortcutAdded() async {
-        guard case .waitingForUser(let draft, let setupKind) = step else { return }
-        guard await savePending(draft, setup: setupKind, progress: .linkingTrigger) else { return }
+        guard case .waitingForUser(let draft, let setupKind) = step,
+              currentAutomationId != nil, let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
+        guard await savePending(draft, setup: setupKind, progress: .linkingTrigger, attempt: attempt),
+              owns(attempt) else { return }
         step = .linkingTrigger(draft: draft, setup: setupKind, steps: triggerLinkingSteps(draft))
     }
 
@@ -429,11 +672,13 @@ public final class BuilderMachine: ObservableObject {
     /// budur (bkz. `confirmGuidedSetupDone` — guided_manual için ayrı,
     /// tek adımlı yol).
     public func confirmTriggerLinked() async {
-        guard case .linkingTrigger(let draft, let setupKind, _) = step else { return }
-        let id = currentAutomationId ?? idGenerator()
+        guard case .linkingTrigger(let draft, let setupKind, _) = step,
+              let id = currentAutomationId, let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
         let automation = buildAutomation(draft, setup: setupKind, installStatus: .installed, id: id)
-        guard await saveRequired(automation) else { return }
-        await recordActivity(.setupUserConfirmed, source: .userReported, for: automation, eventId: "confirmed-\(id)")
+        guard await saveRequired(automation, attempt: attempt), owns(attempt) else { return }
+        await recordActivity(.setupUserConfirmed, source: .userReported, for: automation, eventId: "confirmed-\(id)", attempt: attempt)
+        guard owns(attempt) else { return }
         step = .installed(automation: automation)
     }
 
@@ -441,11 +686,13 @@ public final class BuilderMachine: ObservableObject {
     /// otomasyonun TAMAMINI (tetikleyici dahil) zaten elle kurdu — ayrı
     /// bir `linkingTrigger` adımına gerek yok, tek onay yeterli.
     public func confirmGuidedSetupDone() async {
-        guard case .setup(let draft, let setupKind) = step, isGuidedManual(setupKind) else { return }
-        let id = currentAutomationId ?? idGenerator()
+        guard case .setup(let draft, let setupKind) = step, isGuidedManual(setupKind),
+              let id = currentAutomationId, let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
         let automation = buildAutomation(draft, setup: setupKind, installStatus: .installed, id: id)
-        guard await saveRequired(automation) else { return }
-        await recordActivity(.setupUserConfirmed, source: .userReported, for: automation, eventId: "confirmed-\(id)")
+        guard await saveRequired(automation, attempt: attempt), owns(attempt) else { return }
+        await recordActivity(.setupUserConfirmed, source: .userReported, for: automation, eventId: "confirmed-\(id)", attempt: attempt)
+        guard owns(attempt) else { return }
         step = .installed(automation: automation)
     }
 
@@ -464,10 +711,10 @@ public final class BuilderMachine: ObservableObject {
             draft = d; setupKind = s
         default: return
         }
-        if let id = currentAutomationId {
-            let failed = buildAutomation(draft, setup: setupKind, installStatus: .failed, id: id)
-            guard await saveRequired(failed) else { return }
-        }
+        guard let id = currentAutomationId, let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
+        let failed = buildAutomation(draft, setup: setupKind, installStatus: .failed, id: id)
+        guard await saveRequired(failed, attempt: attempt), owns(attempt) else { return }
         step = .setupFailed(draft: draft, setup: setupKind, reason: reason)
     }
 
@@ -475,11 +722,12 @@ public final class BuilderMachine: ObservableObject {
     /// varsa yeniden denendiği için `pendingUser`'a döner (bir önceki
     /// `failed` durum kalıcı değil, yeniden deneme aktif bir girişimdir).
     public func retrySetup() async {
-        guard case .setupFailed(let draft, let setupKind, _) = step else { return }
-        if let id = currentAutomationId {
-            let pending = buildAutomation(draft, setup: setupKind, installStatus: .pendingUser, id: id, progress: .setup)
-            guard await saveRequired(pending) else { return }
-        }
+        guard case .setupFailed(let draft, let setupKind, _) = step,
+              let id = currentAutomationId, let attempt = beginSetup() else { return }
+        defer { finishSetup(attempt) }
+        let pending = buildAutomation(draft, setup: setupKind, installStatus: .pendingUser, id: id, progress: .setup)
+        guard await saveRequired(pending, attempt: attempt), owns(attempt) else { return }
+        pendingHandoff = nil
         step = .setup(draft: draft, setup: setupKind)
     }
 
@@ -694,27 +942,38 @@ public final class BuilderMachine: ObservableObject {
         )
     }
 
-    private func savePending(_ draft: DraftAutomationPlan, setup: SetupKind, progress: SetupProgress) async -> Bool {
-        guard let id = currentAutomationId else { return false }
-        return await saveRequired(buildAutomation(draft, setup: setup, installStatus: .pendingUser, id: id, progress: progress))
+    private func savePending(_ draft: DraftAutomationPlan, setup: SetupKind, progress: SetupProgress,
+                             attempt: SetupAttempt) async -> Bool {
+        guard owns(attempt), let id = attempt.targetID else { return false }
+        return await saveRequired(buildAutomation(draft, setup: setup, installStatus: .pendingUser, id: id, progress: progress), attempt: attempt)
     }
 
-    private func saveRequired(_ automation: Automation) async -> Bool {
-        guard await repository.save(automation) else {
-            persistenceMessage = await repository.storageState() == .ready
-                ? "Değişiklik kaydedilemedi. Bu adım tamamlanmadı; tekrar denemek için düğmeye yeniden bas."
+    private func saveRequired(_ automation: Automation, attempt: SetupAttempt) async -> Bool {
+        guard owns(attempt), automation.id == attempt.targetID,
+              automation.userId == AccountState.localAutomationOwnerID else { return false }
+        let expected = currentMutationToken
+        let committed = await repository.compareAndSave(automation, expected: expected)
+        guard owns(attempt) else { return false }
+        guard let committed else {
+            let state = await repository.storageState()
+            guard owns(attempt) else { return false }
+            persistenceMessage = state == .ready
+                ? "Kayıt değişmiş veya kaydedilememiş olabilir. Kuruluma devam etmeden önce kaydı kontrol et."
                 : "Otomasyon kayıtları okunamıyor. Veri korunuyor; kurtarma yapılmadan kayıt değiştirilemez."
             return false
         }
+        currentMutationToken = committed
         persistenceMessage = nil
         return true
     }
 
     private func recordActivity(
         _ type: ActivityEventType, source: ActivitySource, for automation: Automation,
-        eventId: String = UUID().uuidString
+        eventId: String = UUID().uuidString, attempt: SetupAttempt
     ) async {
-        guard let activityStore else { return }
+        guard owns(attempt), automation.id == attempt.targetID,
+              automation.userId == AccountState.localAutomationOwnerID,
+              let activityStore else { return }
         let event = AutomationActivity(
             eventId: eventId,
             automationId: automation.sourceAutomationId ?? automation.id,

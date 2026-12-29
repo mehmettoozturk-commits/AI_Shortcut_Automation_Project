@@ -11,6 +11,11 @@ private actor ControlledAutomationRepository: AutomationRepository {
         guard writable else { return false }
         return await base.save(automation)
     }
+    func snapshot(_ id: String) async -> AutomationRecordSnapshot? { await base.snapshot(id) }
+    func compareAndSave(_ automation: Automation, expected: UUID?) async -> UUID? {
+        guard writable else { return nil }
+        return await base.compareAndSave(automation, expected: expected)
+    }
     func setActive(_ id: String, active: Bool) async -> Bool {
         guard writable else { return false }
         return await base.setActive(id, active: active)

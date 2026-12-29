@@ -11,6 +11,10 @@ private actor UIStorageStub: AutomationRepository {
     func list() async -> [Automation] { state == .ready ? await base.list() : [] }
     func storageState() async -> AutomationStorageState { state }
     func save(_ automation: Automation) async -> Bool { writable ? await base.save(automation) : false }
+    func snapshot(_ id: String) async -> AutomationRecordSnapshot? { state == .ready ? await base.snapshot(id) : nil }
+    func compareAndSave(_ automation: Automation, expected: UUID?) async -> UUID? {
+        writable ? await base.compareAndSave(automation, expected: expected) : nil
+    }
     func setActive(_ id: String, active: Bool) async -> Bool { writable ? await base.setActive(id, active: active) : false }
     func deleteLocalRecord(_ id: String) async -> Bool { writable ? await base.deleteLocalRecord(id) : false }
 }

@@ -1,6 +1,3 @@
-// Phase 4D-1 — desteklenmeyen eylem (docs/ux.md §7.3): akış durmaz,
-// registry'den türeyen alternatifler gösterilir (hardcode değil).
-
 import AutomationCore
 import SwiftUI
 
@@ -10,32 +7,19 @@ struct UnsupportedView: View {
     let message: String
     let alternatives: [UnsupportedAlternative]
     let manualSteps: [String]?
-
     var body: some View {
-        VStack(spacing: 16) {
-            Text(message)
-                .accessibilityIdentifier("unsupportedMessage")
-
+        AutomationFlowScreen(title: "Başka bir yol deneyelim.") {
+            AutomationNotice(title: "Bu istek için bir sınır var", message: message, warning: true).accessibilityIdentifier("unsupportedMessage")
             if !alternatives.isEmpty {
-                Text("Bunun yerine:")
+                Text("Bunun yerine").font(.headline)
                 ForEach(alternatives) { alternative in
-                    Button(alternative.description) {
-                        viewModel.chooseAlternative(alternative.id)
-                    }
+                    Button(alternative.description) { viewModel.chooseAlternative(alternative.id) }
+                        .buttonStyle(AutomationSecondaryButtonStyle())
                 }
             }
-
-            if let manualSteps, !manualSteps.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(manualSteps, id: \.self) { step in
-                        Text("• \(step)")
-                    }
-                }
-            }
-
-            Button("✎ Değiştir") { viewModel.revise() }
-                .accessibilityIdentifier("reviseButton")
+            if let manualSteps, !manualSteps.isEmpty { AutomationCard { AutomationInstructionList(steps: manualSteps) } }
+            Button("İsteği değiştir") { viewModel.revise() }
+                .buttonStyle(AutomationPrimaryButtonStyle()).accessibilityIdentifier("reviseButton")
         }
-        .padding()
     }
 }
