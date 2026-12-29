@@ -54,10 +54,19 @@ final class ManualNetworkSetupGuidanceTests: XCTestCase {
                      "Evimin dışına çıktığımda,Wi‑Fi‘yi kapat ve hücresel veriyi aç",
                      "Evden çıkarken mobil interneti açıp wifi'yi kapatır mısın?",
                      "Evden ayrıldığım zaman,  mobil veriyi açıp wifi kapat",
-                     "Evden çıktığım zaman WIFI kapat, hücreseli aç."] {
+                     "Evden çıktığım zaman WIFI kapat, hücreseli aç.",
+                     "Evimden çıktığımda Wi-Fi kapansın, mobil veri açılsın",
+                     "Evimden çıkınca mobil veri açılsın ve Wi-Fi kapansın.",
+                     "Evimden ayrıldığımda Wi-Fi'yi devre dışı bırak, hücresel veriyi etkinleştir",
+                     "Evimden ayrılırken mobil veriyi etkinleştirip Wi-Fi'yi devre dışı bırak",
+                     "Wi-Fi'yi devre dışı bırakıp mobil veriyi etkinleştir evimden çıkınca",
+                     "Evden çıkınca Wi-Fi'yi devre dışı bırakıp mobil veriyi etkinleştirebilir misin?",
+                     "Evimden çıktığımda mobil interneti etkinleştirip WiFi'yi devre dışı bırakır mısın?",
+                     "Evimden çıkarken Wi-Fi kapansın ve hücresel veri açılsın planlar mısın?",
+                     "Evimden dışarı çıkınca WiFi kapansın, mobil veriyi etkinleştir"] {
             machine.setText(text)
             await machine.submit()
-            XCTAssertEqual(machine.plannerFailure, .manualNetworkSetupRequired)
+            XCTAssertEqual(machine.plannerFailure, .manualNetworkSetupRequired, "Manual fixture: \(text)")
             guard case .capturing(let retained, let draft, let shown) = machine.step else {
                 return XCTFail("Manual guidance must stay outside executable setup")
             }
@@ -112,11 +121,28 @@ final class ManualNetworkSetupGuidanceTests: XCTestCase {
                       "Evden çıkınca yalnızca wifi kapat",
                       "Evden çıkınca wifi kapatıp mobil veriyi açma",
                       "Evden çıkınca wifi kapatıp mobil veriyi açıp bluetooth aç",
-                      "Evden çıkınca wifi kapatıp mobil veriyi aç planlar mısın ve alarm kur"]
+                      "Evden çıkınca wifi kapatıp mobil veriyi aç planlar mısın ve alarm kur",
+                      "Evimden çıkınca Wi-Fi kapanmasın, mobil veri açılsın.",
+                      "Evimden çıkınca Wi-Fi kapansın, mobil veri açılmasın",
+                      "Evimden çıkınca Wi-Fi'yi devre dışı bırakma, mobil veriyi etkinleştir",
+                      "Evimden çıkınca Wi-Fi'yi devre dışı bırak, mobil veriyi etkinleştirme",
+                      "Evimden çıkınca Wi-Fi etkinleşsin, mobil veri kapansın",
+                      "Evimden çıkınca mobil veriyi devre dışı bırak, Wi-Fi'yi etkinleştir",
+                      "Evimden çıkınca Wi-Fi kapansın, mobil veri açılsın ve bluetooth açılsın",
+                      "Evimden çıkınca Wi-Fi kapansın ama mobil veri açılsın",
+                      "Evimden çıkınca Wi-Fi kapansın, mobil veri açılsın?",
+                      "Evimden çıkınca Wi-Fi kapansın ya da mobil veri açılsın.",
+                      "Evimden çıkınca Wi-Fi kapansın, mobil veri açılsın eğer pil düşükse",
+                      "Evimden çıkınca ve işe varınca Wi-Fi kapansın, mobil veri açılsın",
+                      "Evimden çıkınca mobil veriyi etkinleştir",
+                      "Eve geldiğimde Wi-Fi'yi devre dışı bırak, mobil veriyi etkinleştir",
+                      "Evden çıkınca Wi-Fi kapansın, hücresel veri açılsın. Sonra alarm kur",
+                      "Evden çıkınca Wi-Fi'yi devre dışı bırakıp mobil veriyi etkinleştir planlar mısın ve alarm kur",
+                      "Evimden çıkınca Wi-Fi kapansın, mobil veri açılsın " + String(repeating: "x", count: 513)]
         for text in inputs {
             machine.setText(text)
             await machine.submit()
-            XCTAssertNil(machine.plannerFailure)
+            XCTAssertNil(machine.plannerFailure, "Ordinary planner fixture: \(text)")
         }
         let calls = await planner.drafts
         let records = await repository.list()
@@ -139,13 +165,16 @@ final class ManualNetworkSetupGuidanceTests: XCTestCase {
             device: DeviceContext(osVersion: 26, hasCarPlay: false))
         let opened = await machine.openRevision(of: original.id)
         XCTAssertTrue(opened)
-        machine.setText("Evden çıktığımda wifi kapat hürceseli aç")
-        await machine.submit()
-        XCTAssertNil(machine.plannerFailure)
+        for text in ["Evden çıktığımda wifi kapat hürceseli aç",
+                     "Evimden çıkınca Wi-Fi kapansın, mobil veri açılsın"] {
+            machine.setText(text)
+            await machine.submit()
+            XCTAssertNil(machine.plannerFailure)
+        }
         let calls = await planner.drafts
         let records = await repository.list()
-        XCTAssertEqual(calls.count, 1)
-        XCTAssertEqual(calls.first.flatMap { $0 }?.name, original.name)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls.allSatisfy { $0?.name == original.name })
         XCTAssertEqual(records.count, 1)
         XCTAssertEqual(records.first?.id, original.id)
         XCTAssertEqual(records.first?.installStatus, .installed)
