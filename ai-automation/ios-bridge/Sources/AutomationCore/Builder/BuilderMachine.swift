@@ -633,8 +633,15 @@ public final class BuilderMachine: ObservableObject {
         guard owns(attempt) else { return }
         guard opened else {
             let failed = buildAutomation(draft, setup: setupKind, installStatus: .failed, id: id)
-            guard await saveRequired(failed, attempt: attempt), owns(attempt) else { return }
-            step = .setupFailed(draft: draft, setup: setupKind, reason: "Kestirmeler uygulaması açılamadı.")
+            let failureRecorded = await saveRequired(failed, attempt: attempt)
+            guard owns(attempt) else { return }
+            // The URL was consumed at the committed pre-dispatch checkpoint.
+            // A known false open is still a failure even when its status
+            // cannot be saved; never restore the old handoff or its checkpoint.
+            let reason = failureRecorded
+                ? "Kestirmeler uygulaması açılamadı."
+                : "Kestirmeler uygulaması açılamadı. Başarısızlık durumu kaydedilemedi; önce kayıt sorununu giderip tekrar dene."
+            step = .setupFailed(draft: draft, setup: setupKind, reason: reason)
             return
         }
         let automation = await repository.list().first(where: { $0.id == id })
