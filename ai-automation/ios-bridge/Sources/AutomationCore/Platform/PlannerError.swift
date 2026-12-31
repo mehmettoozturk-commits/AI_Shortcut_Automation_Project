@@ -41,6 +41,10 @@ public enum ManualNetworkSetupGuidance {
         "evden çıkarken", "evden ayrıldığımda", "evden ayrılınca",
         "evden ayrıldığım zaman", "evden ayrılırken",
         "evden dışarı çıktığımda", "evden dışarı çıkınca",
+        "evimden çıktığımda", "evimden çıkınca", "evimden çıktığım zaman",
+        "evimden çıkarken", "evimden ayrıldığımda", "evimden ayrılınca",
+        "evimden ayrıldığım zaman", "evimden ayrılırken",
+        "evimden dışarı çıktığımda", "evimden dışarı çıkınca",
         "evimin dışına çıktığımda", "evimin dışına çıkınca",
     ]
 
@@ -101,19 +105,24 @@ public enum ManualNetworkSetupGuidance {
     }
 
     private static func matchesActions(_ text: String, allowPlain: Bool, allowPolite: Bool) -> Bool {
-        // A participial first action (kapatıp/açıp) takes only whitespace.
-        // An imperative first action may also be joined by "ve" or a comma.
+        // A participial first action takes only whitespace. An explicit
+        // affirmative command or requested state may also be joined by
+        // "ve" or a comma. Multiword verbs are complete forms, not keywords.
         let joins = [" ", " ve ", ", ", ","]
         return matchesPair(text, firstTargets: wifi, firstForms: [
-            ("kapat", joins), ("kapatıp", [" "]),
+            ("kapat", joins), ("kapansın", joins), ("devre dışı bırak", joins),
+            ("kapatıp", [" "]), ("devre dışı bırakıp", [" "]),
         ], secondTargets: mobile,
-           finalForms: (allowPlain ? ["aç"] : []) +
-                       (allowPolite ? ["açar mısın", "açabilir misin"] : []))
+           finalForms: (allowPlain ? ["aç", "açılsın", "etkinleştir"] : []) +
+                       (allowPolite ? ["açar mısın", "açabilir misin",
+                                        "etkinleştirir misin", "etkinleştirebilir misin"] : []))
         || matchesPair(text, firstTargets: mobile, firstForms: [
-            ("aç", joins), ("açıp", [" "]),
+            ("aç", joins), ("açılsın", joins), ("etkinleştir", joins),
+            ("açıp", [" "]), ("etkinleştirip", [" "]),
         ], secondTargets: wifi,
-           finalForms: (allowPlain ? ["kapat"] : []) +
-                       (allowPolite ? ["kapatır mısın", "kapatabilir misin"] : []))
+           finalForms: (allowPlain ? ["kapat", "kapansın", "devre dışı bırak"] : []) +
+                       (allowPolite ? ["kapatır mısın", "kapatabilir misin",
+                                        "devre dışı bırakır mısın", "devre dışı bırakabilir misin"] : []))
     }
 
     private static func matchesPair(
